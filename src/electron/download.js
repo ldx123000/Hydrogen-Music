@@ -296,42 +296,17 @@ async function fetchDownloadCover(coverUrl) {
 }
 
 async function writeMp3DownloadTags(audioPath, patch) {
-  const header = Buffer.alloc(4)
-  const file = await fsp.open(audioPath, 'r')
-  try {
-    await file.read(header, 0, header.length, 0)
-  } finally {
-    await file.close()
-  }
+  const { parseFile, updateFile } = await import('music-metadata')
+  const metadata = await parseFile(audioPath)
+  const tagTypes = metadata.format.tagTypes || []
 
-  // The editor only preserves ID3v2.4 tags. Keep the legacy updater for older tags.
-  if (header.toString('ascii', 0, 3) === 'ID3' && (header[3] === 2 || header[3] === 3)) {
-    const NodeID3 = require('node-id3')
-    const tags = {
-      title: patch.title,
-      artist: patch.artist,
-      album: patch.album,
-      comment: patch.comment[0],
-    }
-    if (patch.native) {
-      tags.userDefinedText = [{ description: 'LYRICS', value: patch.native['TXXX:LYRICS'] }]
-    }
-    if (patch.picture) {
-      const picture = patch.picture[0]
-      tags.image = {
-        mime: picture.format,
-        type: { id: 3, name: 'front cover' },
-        description: 'Cover',
-        imageBuffer: picture.data,
-      }
-    }
-    // The library's Promise updater still reads paths synchronously; pass a buffer instead.
-    const audio = await fsp.readFile(audioPath)
-    await fsp.writeFile(audioPath, NodeID3.update(tags, audio))
+  // Tags are written as ID3v2.4. Carry the common fields of an older ID3v2 tag over to the new one.
+  if (tagTypes.includes('ID3v2.2') || tagTypes.includes('ID3v2.3')) {
+    const { chapters, ...existing } = metadata.common
+    await updateFile(audioPath, { ...existing, ...patch }, { replaceId3: true })
     return
   }
 
-  const { updateFile } = await import('music-metadata-editor')
   await updateFile(audioPath, patch)
 }
 
@@ -381,7 +356,7 @@ async function finalizeDownloadMetadata(item, context, settings) {
       const embedBuf = preparedCover.buffer
       const embedMime = preparedCover.mime
       if (extLower === '.mp3' || (extLower === '.flac' && (embedMime === 'image/png' || embedMime === 'image/jpeg'))) {
-        // An empty description uses the editor's Windows thumbnail-compatible encoding.
+        // An empty description uses music-metadata's Windows thumbnail-compatible encoding.
         tagPatch.picture = [{ format: embedMime || 'image/jpeg', type: 'Cover (front)', data: embedBuf }]
       } else if (extLower === '.flac') {
         console.warn('FLAC 封面未写入：需要 PNG/JPEG，但当前类型为', embedMime || 'unknown')
@@ -398,20 +373,22 @@ async function finalizeDownloadMetadata(item, context, settings) {
         ...tagPatch,
         title: titleVal,
         artist: artistsArr.join(' / '),
+        artists: artistsArr.length ? artistsArr : undefined,
         album: albumVal,
-        comment: [{ language: 'XXX', text: 'Hydrogen Music' }]
+        comments: [{ language: 'XXX', text: 'Hydrogen Music' }]
       })
     } else if (extLower === '.flac') {
-      const { readTags, updateFile } = await import('music-metadata-editor')
+      const { parseFile, updateFile } = await import('music-metadata')
       if (tagPatch.picture) {
-        const { pictures } = await readTags(audioPath)
-        tagPatch.picture.push(...pictures.filter(picture => picture.type !== 'Cover (front)'))
+        const metadata = await parseFile(audioPath)
+        tagPatch.picture.push(...(metadata.common?.picture || []).filter(picture => picture.type !== 'Cover (front)'))
       }
       await updateFile(audioPath, {
         ...tagPatch,
         title: titleVal,
         album: albumVal || undefined,
-        artist: artistsArr.length ? artistsArr : undefined,
+        artist: artistsArr.length ? artistsArr.join(' / ') : undefined,
+        artists: artistsArr.length ? artistsArr : undefined,
       })
     }
   } catch (e) {
