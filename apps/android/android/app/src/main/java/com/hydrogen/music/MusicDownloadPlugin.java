@@ -10,6 +10,7 @@ import android.provider.MediaStore;
 import android.util.Log;
 import android.util.Base64;
 import android.util.AtomicFile;
+import android.webkit.MimeTypeMap;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -253,7 +254,7 @@ public class MusicDownloadPlugin extends Plugin {
     }
 
     private void writePrivateCover(Uri audio, byte[] bytes) throws IOException {
-        File cover = MusicDocuments.coverFile(getContext(), audio);
+        File cover = MusicDocuments.coverFile(getContext(), MusicDocuments.assetKey(getContext(), audio));
         AtomicFile file = new AtomicFile(cover);
         FileOutputStream out = file.startWrite();
         try {
@@ -276,7 +277,7 @@ public class MusicDownloadPlugin extends Plugin {
             values.put(MediaStore.MediaColumns.MIME_TYPE, guessMime(name));
             values.put(MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
             values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-            created = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            created = resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
         }
         if (created == null) throw new IOException("Could not create " + name);
         try {
@@ -403,6 +404,10 @@ public class MusicDownloadPlugin extends Plugin {
 
     private String guessMime(String fileName) {
         String lower = fileName.toLowerCase(Locale.ROOT);
+        // MediaStore uses its own MIME map to split the extension when it renames duplicate files.
+        String ext = lower.substring(lower.lastIndexOf('.') + 1);
+        String platformMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+        if (platformMime != null && platformMime.startsWith("audio/")) return platformMime;
         if (lower.endsWith(".mp3")) return "audio/mpeg";
         if (lower.endsWith(".flac")) return "audio/flac";
         if (lower.endsWith(".m4a")) return "audio/mp4";

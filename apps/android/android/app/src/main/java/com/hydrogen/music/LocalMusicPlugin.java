@@ -327,7 +327,11 @@ public class LocalMusicPlugin extends Plugin {
     }
 
     private String readSidecarCover(Uri audio) throws IOException {
-        File cover = MusicDocuments.coverFile(getContext(), audio);
+        File cover = MusicDocuments.coverFile(getContext(), MusicDocuments.assetKey(getContext(), audio));
+        if (!cover.isFile()) {
+            String alternate = MusicDocuments.alternateAssetKey(getContext(), audio);
+            if (alternate != null) cover = MusicDocuments.coverFile(getContext(), alternate);
+        }
         byte[] data;
         if (cover.isFile()) {
             data = new AtomicFile(cover).readFully();
@@ -373,8 +377,12 @@ public class LocalMusicPlugin extends Plugin {
     }
 
     private String readSidecarLyric(Uri audio) throws IOException {
-        String saved = getContext().getSharedPreferences("download_lyrics", Activity.MODE_PRIVATE)
-                .getString(MusicDocuments.assetKey(getContext(), audio), null);
+        SharedPreferences lyrics = getContext().getSharedPreferences("download_lyrics", Activity.MODE_PRIVATE);
+        String saved = lyrics.getString(MusicDocuments.assetKey(getContext(), audio), null);
+        if (saved == null) {
+            String alternate = MusicDocuments.alternateAssetKey(getContext(), audio);
+            if (alternate != null) saved = lyrics.getString(alternate, null);
+        }
         if (saved != null) {
             try {
                 return new String(readBytesFromUri(Uri.parse(saved)), StandardCharsets.UTF_8);
