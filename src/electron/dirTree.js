@@ -164,7 +164,7 @@ async function createMusicFileNode(filePath, fileName, progressReporter, parseWi
     baseNode.modifiedTime = fileStat.mtimeMs
 
     try {
-        const metadata = await parseWithLimit(() => parseFile(filePath))
+        const metadata = await parseWithLimit(() => parseFile(filePath, { skipCovers: true }))
         // A single artist credit is not listed in `artists`; fall back to the credit.
         metadata.common.artists = metadata.common.getArtists()
         await enrichMetadataFromSidecars(filePath, metadata)
