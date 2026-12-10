@@ -153,8 +153,9 @@ function normalizeLyricCandidates(rawValue) {
             return
         }
 
-        if (Buffer.isBuffer(value)) {
-            const text = decodeLyricBuffer(value)
+        // music-metadata returns binary tag values as Uint8Array, not Buffer.
+        if (value instanceof Uint8Array) {
+            const text = decodeLyricBuffer(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
             if (text) normalized.push(text)
             return
         }
