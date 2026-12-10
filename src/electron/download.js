@@ -7,6 +7,7 @@ const path = require('path')
 const { nanoid } = require('nanoid')
 const { spawn } = require('child_process')
 const ffmpegPath = require('./ffmpeg')
+const { writeMp3DownloadTags } = require('./downloadTags')
 
 const COVER_TRANSCODE_TIMEOUT_MS = 10000
 
@@ -295,21 +296,6 @@ async function fetchDownloadCover(coverUrl) {
   }
 }
 
-async function writeMp3DownloadTags(audioPath, patch) {
-  const { parseFile, updateFile } = await import('music-metadata')
-  const metadata = await parseFile(audioPath)
-  const tagTypes = metadata.format.tagTypes || []
-
-  // Tags are written as ID3v2.4. Carry the common fields of an older ID3v2 tag over to the new one.
-  if (tagTypes.includes('ID3v2.2') || tagTypes.includes('ID3v2.3')) {
-    const { chapters, ...existing } = metadata.common
-    await updateFile(audioPath, { ...existing, ...patch }, { replaceId3: true })
-    return
-  }
-
-  await updateFile(audioPath, patch)
-}
-
 async function finalizeDownloadMetadata(item, context, settings) {
   if (!context) return
   const audioPath = item.getSavePath()
@@ -365,31 +351,23 @@ async function finalizeDownloadMetadata(item, context, settings) {
   }
 
   try {
-    const titleVal = context.fileName || parsed.name
     const artistsArr = Array.isArray(context.artists) ? context.artists.filter(Boolean) : []
-    const albumVal = context.album || ''
+    tagPatch.title = context.fileName || parsed.name
+    if (context.album) tagPatch.album = context.album
+    if (artistsArr.length) {
+      tagPatch.artist = artistsArr.join(' / ')
+      tagPatch.artists = artistsArr
+    }
     if (extLower === '.mp3') {
-      await writeMp3DownloadTags(audioPath, {
-        ...tagPatch,
-        title: titleVal,
-        artist: artistsArr.join(' / '),
-        artists: artistsArr.length ? artistsArr : undefined,
-        album: albumVal,
-        comments: [{ language: 'XXX', text: 'Hydrogen Music' }]
-      })
+      tagPatch.comments = [{ language: 'XXX', text: 'Hydrogen Music' }]
+      await writeMp3DownloadTags(audioPath, tagPatch)
     } else if (extLower === '.flac') {
       const { parseFile, updateFile } = await import('music-metadata')
       if (tagPatch.picture) {
         const metadata = await parseFile(audioPath)
         tagPatch.picture.push(...(metadata.common?.picture || []).filter(picture => picture.type !== 'Cover (front)'))
       }
-      await updateFile(audioPath, {
-        ...tagPatch,
-        title: titleVal,
-        album: albumVal || undefined,
-        artist: artistsArr.length ? artistsArr.join(' / ') : undefined,
-        artists: artistsArr.length ? artistsArr : undefined,
-      })
+      await updateFile(audioPath, tagPatch)
     }
   } catch (e) {
     console.warn('写入基础标签失败:', e && e.message ? e.message : e)

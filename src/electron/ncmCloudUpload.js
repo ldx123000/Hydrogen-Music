@@ -33,6 +33,7 @@ function getCheckSongId(response) {
 function valueToSearchText(value) {
     if (value == null) return ''
     if (typeof value === 'string' || typeof value === 'number') return String(value)
+    if (ArrayBuffer.isView(value)) return ''
     if (Array.isArray(value)) return value.map(valueToSearchText).filter(Boolean).join(' ')
     if (typeof value === 'object') {
         return Object.entries(value)
@@ -127,7 +128,7 @@ async function createUploadTempCopy(songFile) {
     return { tempDir, tempFilePath }
 }
 
-async function stripHydrogenSourceTags({ tempFilePath, ext, songName, album, artist }) {
+async function stripHydrogenSourceTags({ tempFilePath, metadata, ext, songName, album, artist }) {
     const normalizedExt = String(ext || '').trim().toLowerCase()
 
     if (normalizedExt === 'mp3') {
@@ -143,14 +144,13 @@ async function stripHydrogenSourceTags({ tempFilePath, ext, songName, album, art
 
     if (normalizedExt === 'flac') {
         const { updateFile } = await import('music-metadata')
-        await updateFile(tempFilePath, {
-            native: {
-                NCM_ID: null,
-                NETEASE_ID: null,
-                SOURCE: null,
-                COMMENT: 'Hydrogen Music'
-            }
-        }, { atomic: false })
+        const native = { NCM_ID: null, NETEASE_ID: null, SOURCE_SONG_ID: null, SOURCE: null, COMMENT: 'Hydrogen Music' }
+        const descriptions = (metadata.native.vorbis || []).filter(tag => tag.id === 'DESCRIPTION')
+        const kept = descriptions.filter(tag => !hasHydrogenMarker(tag.id, tag.value))
+        if (kept.length !== descriptions.length) {
+            native.DESCRIPTION = kept.length ? kept.map(tag => tag.value) : null
+        }
+        await updateFile(tempFilePath, { native })
         return true
     }
 
@@ -170,6 +170,7 @@ async function prepareSongFileForUpload({ songFile, metadata, ext, songName, alb
     try {
         const sanitized = await stripHydrogenSourceTags({
             tempFilePath,
+            metadata,
             ext,
             songName,
             album,
