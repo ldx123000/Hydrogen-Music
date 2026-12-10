@@ -74,7 +74,7 @@ function hasHydrogenMarker(key, value) {
 
 function hasHydrogenSourceTags(metadata) {
     const common = metadata?.common || {}
-    if (hasHydrogenMarker('COMMENT', common.comment)) return true
+    if (hasHydrogenMarker('COMMENT', common.comments)) return true
     if (hasHydrogenMarker('DESCRIPTION', common.description)) return true
 
     const nativeGroups = metadata?.native || {}
@@ -134,12 +134,12 @@ async function stripHydrogenSourceTags({ tempFilePath, ext, songName, album, art
     const normalizedExt = String(ext || '').trim().toLowerCase()
 
     if (normalizedExt === 'mp3') {
-        const { updateFile } = await import('music-metadata-editor')
+        const { updateFile } = await import('music-metadata')
         await updateFile(tempFilePath, {
             title: songName || undefined,
             artist: artist || undefined,
             album: album || undefined,
-            comment: [{ language: 'XXX', text: 'Hydrogen Music' }],
+            comments: [{ language: 'XXX', text: 'Hydrogen Music' }],
         }, { replaceId3: true })
         return true
     }
