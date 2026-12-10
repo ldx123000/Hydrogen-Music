@@ -19,6 +19,7 @@ export const useLocalStore = defineStore('localStore', {
             isDownloading: false,
             downloadList: [],
             downloadedFolderSettings: null,
+            publicDownloads: false,
             downloadedMusicFolder: null,
             downloadedFiles: null,
             localFolderSettings: [],
@@ -58,10 +59,7 @@ export const useLocalStore = defineStore('localStore', {
             // Android 上不需要先设置下载目录：原生 MusicDownload 插件通过 MediaStore
             // 直接写入系统公共「下载」目录（Android 10+），无需任何目录授权。
             // 桌面端仍要求先设置目录（下载器需要目标路径）。
-            const nativeDownloadReady = typeof window !== 'undefined'
-                && !!window.Capacitor
-                && !!(window.Capacitor.Plugins && window.Capacitor.Plugins.MusicDownload)
-            if(!this.downloadedFolderSettings && !nativeDownloadReady) {
+            if (!this.downloadedFolderSettings && !this.publicDownloads) {
                 noticeOpen("请先在设置中设置下载目录", 2)
                 return
             }

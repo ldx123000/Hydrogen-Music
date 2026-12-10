@@ -6,6 +6,7 @@ import { noticeOpen, dialogOpen } from '@/utils/dialog'
 import { applySettingsSnapshot, initSettings } from '@/utils/initApp'
 import { getVipInfo } from '@/api/user'
 import { isLogin } from '@/utils/authority'
+import { useLocalStore } from '@/store/localStore'
 import { useUserStore } from '@/store/userStore'
 import { usePlayerStore } from '@/store/playerStore'
 import Selector from '../components/Selector.vue'
@@ -24,6 +25,7 @@ const { MUSIC_LEVEL_OPTIONS, normalizeSettings } = settingsSchema
 
 const router = useRouter()
 const userStore = useUserStore()
+const localStore = useLocalStore()
 const playerStore = usePlayerStore()
 
 const vipInfo = ref(null)
@@ -153,6 +155,8 @@ const localHifiOutputModeOptions = computed(() => {
 })
 const hifiOutputBusy = ref(false)
 const downloadFolder = ref(null)
+const folderNames = ref({})
+const folderLabel = value => folderNames.value[value] || value
 const downloadCreateSongFolder = ref(false)
 const downloadSaveLyricFile = ref(false)
 const videoFolder = ref(null)
@@ -228,6 +232,7 @@ const applySettingsToForm = settings => {
     playerStore.localHifiMpvPath = normalizedSettings.music.localHifiMpvPath
     playerStore.localHifiAudioDevice = normalizedSettings.music.localHifiAudioDevice
     videoFolder.value = normalizedSettings.local.videoFolder
+    folderNames.value = normalizedSettings.local.folderNames || {}
     downloadFolder.value = normalizedSettings.local.downloadFolder
     downloadCreateSongFolder.value = !!normalizedSettings.local.downloadCreateSongFolder
     downloadSaveLyricFile.value = !!normalizedSettings.local.downloadSaveLyricFile
@@ -335,6 +340,8 @@ const setAppSettings = () => {
             downloadCreateSongFolder: downloadCreateSongFolder.value,
             downloadSaveLyricFile: downloadSaveLyricFile.value,
             localFolder: localFolder.value,
+            folderNames: Object.fromEntries([downloadFolder.value, ...localFolder.value]
+                .filter(uri => folderNames.value[uri]).map(uri => [uri, folderNames.value[uri]])),
         },
         shortcuts: shortcutsList.value,
         other: {
@@ -411,16 +418,19 @@ const selectFolder = type => {
     // 桌面端 openFile 由 Electron 提供真实路径；安卓上它是空实现（返回 null），
     // 所以"下载目录"以前永远停在"待选择"，下载时就会提示"请先在设置中设置下载目录"。
     const plugin = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.LocalMusic
-    const pickViaNative = (onPicked) => {
-        plugin.pickFolder()
-            .then(result => { if (result && result.uri) onPicked(result) })
-            .catch(() => { /* 用户取消，忽略 */ })
+    const pickViaNative = async onPicked => {
+        try {
+            const { uri, name } = await plugin.pickFolder({ type })
+            folderNames.value[uri] = name
+            onPicked(uri)
+        } catch (error) {
+            if (error.message !== 'cancelled') noticeOpen('目录授权失败，请重新选择可访问的目录', 3)
+        }
     }
 
     if (type == 'download') {
         if (plugin && typeof plugin.pickFolder === 'function') {
-            // 存目录名用于显示；真正的 URI 由插件持久化，下载/扫描时使用
-            pickViaNative(result => { downloadFolder.value = result.name || 'Download' })
+            pickViaNative(uri => { downloadFolder.value = uri })
             return
         }
         windowApi.openFile().then(path => {
@@ -428,9 +438,8 @@ const selectFolder = type => {
         })
     } else if (type == 'local') {
         if (plugin && typeof plugin.pickFolder === 'function') {
-            pickViaNative(result => {
-                const label = result.name || 'Download'
-                if (localFolder.value.indexOf(label) == -1) localFolder.value.push(label)
+            pickViaNative(uri => {
+                if (!localFolder.value.includes(uri)) localFolder.value.push(uri)
             })
             return
         }
@@ -961,7 +970,7 @@ const toggleLocalOnlyMode = async () => {
                         <div class="option" v-if="!userStore.localOnlyMode">
                             <div class="option-name">下载目录</div>
                             <div class="select-download-folder">
-                                <div class="selected-folder" :title="downloadFolder">{{ downloadFolder ? downloadFolder : '待选择' }}</div>
+                                <div class="selected-folder" :title="downloadFolder">{{ folderLabel(downloadFolder) || (localStore.publicDownloads ? '系统下载目录（Download）' : '待选择') }}</div>
                                 <div class="select-option" @click="selectFolder('download')">选择</div>
                             </div>
                         </div>
@@ -992,7 +1001,7 @@ const toggleLocalOnlyMode = async () => {
                             <!-- 与「下载目录」用同一套 UI（select-download-folder + select-option），
                                  两处外观、间距、对齐完全一致；也不再显示那段说明文字。 -->
                             <div class="select-download-folder">
-                                <div class="selected-folder" :title="item" @contextmenu="deleteLocalFolder(index)" v-for="(item, index) in localFolder">{{ item ? item : '请添加' }}</div>
+                                <div class="selected-folder" :title="item" @contextmenu="deleteLocalFolder(index)" v-for="(item, index) in localFolder">{{ folderLabel(item) || '请添加' }}</div>
                                 <div class="select-option" @click="selectFolder('local')">添加</div>
                             </div>
                         </div>

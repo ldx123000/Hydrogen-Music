@@ -7,7 +7,6 @@ import { buildLocalSongSearchText } from './songFilter'
 
 const localStore = useLocalStore(pinia)
 const { downloadedMusicFolder, downloadedFiles, localMusicFolder, localMusicList, localMusicClassify, isRefreshLocalFile } = storeToRefs(localStore)
-const pendingScanTypes = new Set()
 let bridgeInitialized = false
 let removeLocalMusicCountListener = null
 let removeLocalMusicFilesListener = null
@@ -236,11 +235,8 @@ export function scanMusic(params) {
     initLocalMusicBridge()
 
     const type = params?.type
-    const refresh = params?.refresh === true
     if (!type) return
-    if (!refresh && pendingScanTypes.has(type)) return
 
-    pendingScanTypes.add(type)
     if(isRefreshLocalFile.value)
         noticeOpen("正在扫描本地音乐,请稍等", 3)
     windowApi.scanLocalMusic(params)
@@ -256,7 +252,11 @@ export function initLocalMusicBridge() {
 
     removeLocalMusicFilesListener = windowApi.localMusicFiles((event, localData) => {
         if (!localData?.type) return
-        pendingScanTypes.delete(localData.type)
+        if (localData.error) {
+            noticeOpen('无法读取音乐目录，请在设置中检查并重新授权', 4)
+            isRefreshLocalFile.value = false
+            return
+        }
 
         if(localData.type == 'downloaded') {
             const derived = ensureDerivedPayload('downloaded', localData)
@@ -268,7 +268,10 @@ export function initLocalMusicBridge() {
             applyLocalPayload(localData, derived)
         }
 
-        if(isRefreshLocalFile.value) {
+        if (localData.unavailable?.length) {
+            noticeOpen('已扫描 ' + localData.count + ' 首，另有 ' + localData.unavailable.length + ' 个目录无法读取，请检查目录授权', 4)
+            isRefreshLocalFile.value = false
+        } else if(isRefreshLocalFile.value) {
             if(localData.type == 'downloaded') {
                 noticeOpen("下载目录已更新，共" + localData.count + '首音乐', 3)
             } else {
@@ -285,5 +288,4 @@ export function destroyLocalMusicBridge() {
     removeLocalMusicCountListener = null
     removeLocalMusicFilesListener = null
     bridgeInitialized = false
-    pendingScanTypes.clear()
 }

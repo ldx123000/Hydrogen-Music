@@ -156,7 +156,7 @@ export const initDownloadManager = () => {
             
             // 下载完成后自动刷新下载目录
             setTimeout(() => {
-                if (localStore.downloadedFolderSettings) {
+                if (localStore.downloadedFolderSettings || localStore.publicDownloads) {
                     noticeOpen("正在刷新下载目录...", 2)
                     // 延迟一点时间再扫描，确保用户能看到"全部下载完毕"的提示
                     setTimeout(() => {
@@ -202,6 +202,14 @@ export const initDownloadManager = () => {
     window.addEventListener('hm:download-start', startQueue)
 
     windowApi.downloadError(code => {
+        if (code === 'lyricSaveFailed') {
+            noticeOpen('音频已保存，独立歌词文件保存失败', 4)
+            return
+        }
+        // Keep the failed item queued so Start retries it after the folder is reauthorized.
+        currentIndex = -1
+        isDownloading.value = false
+        isFirstDownload.value = true
         if (code == 'noSavePath') {
             noticeOpen('请先在设置中设置下载目录', 2)
             return
@@ -210,7 +218,7 @@ export const initDownloadManager = () => {
         // 明确告诉用户"重新选目录"，而不是笼统的"下载失败"。
         if (typeof code === 'string' && code.indexOf('saveFailed') === 0) {
             console.warn('[download] 写入目录失败:', code)
-            noticeOpen('无法写入下载目录，请在设置里重新选择（建议用系统文件选择器选「Download」）', 4)
+            noticeOpen('无法写入下载目录，请在设置中重新选择可写目录，然后点击开始重试', 4)
             return
         }
         noticeOpen('下载失败', 2)

@@ -1787,6 +1787,10 @@ function hydrateGaplessStartedSongAssets(targetSong, targetSongId) {
 
 function fadeOutPreviousHowlForGapless(previousHowl, nextHowl) {
     if (!previousHowl || previousHowl === nextHowl) return
+    if (document.hidden) {
+        previousHowl.unload?.()
+        return
+    }
 
     try {
         const fromVolume = typeof previousHowl.volume === 'function' ? previousHowl.volume() : volume.value

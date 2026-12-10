@@ -57,11 +57,13 @@ function applyLocalSettings(settings, { hydrateLocalMusic = false } = {}) {
     const nextDownloadFolder = settings?.local?.downloadFolder || null
     const nextLocalFolders = Array.isArray(settings?.local?.localFolder) ? settings.local.localFolder : []
 
+    const downloadChanged = localStore.downloadedFolderSettings !== nextDownloadFolder
+    const localChanged = JSON.stringify(localStore.localFolderSettings) !== JSON.stringify(nextLocalFolders)
     localStore.downloadedFolderSettings = nextDownloadFolder
     localStore.localFolderSettings = nextLocalFolders
     localStore.quitApp = settings?.other?.quitApp
 
-    if (!nextDownloadFolder && localStore.downloadedMusicFolder) {
+    if (downloadChanged) {
         localStore.downloadedMusicFolder = null
         localStore.downloadedFiles = null
         localStore.lookupIndex = {
@@ -73,11 +75,12 @@ function applyLocalSettings(settings, { hydrateLocalMusic = false } = {}) {
             },
         }
         windowApi.clearLocalMusicData('downloaded')
-    } else if (hydrateLocalMusic && nextDownloadFolder && !localStore.downloadedMusicFolder) {
+    }
+    if (hydrateLocalMusic && (nextDownloadFolder || localStore.publicDownloads) && !localStore.downloadedMusicFolder) {
         scanMusicDeferred({ type: 'downloaded', refresh: false })
     }
 
-    if (nextLocalFolders.length === 0 && localStore.localMusicFolder) {
+    if (localChanged) {
         localStore.localMusicFolder = null
         localStore.localMusicList = null
         localStore.localMusicClassify = null
@@ -92,7 +95,8 @@ function applyLocalSettings(settings, { hydrateLocalMusic = false } = {}) {
             },
         }
         windowApi.clearLocalMusicData('local')
-    } else if (hydrateLocalMusic && nextLocalFolders.length !== 0 && !localStore.localMusicFolder) {
+    }
+    if (hydrateLocalMusic && nextLocalFolders.length !== 0 && !localStore.localMusicFolder) {
         scanMusicDeferred({ type: 'local', refresh: false })
     }
 }
@@ -233,6 +237,8 @@ async function runBaseAppInit() {
     await initPlayerExternalBridge()
     const { initDownloadManager } = await loadDownloadManagerModule()
     initDownloadManager()
+    const downloader = window.Capacitor?.Plugins?.MusicDownload
+    if (downloader) localStore.publicDownloads = (await downloader.getStorageSupport()).publicDownloads
     await initSettings({ hydrateLocalMusic: false })
     resetStartupPlayerState()
 }

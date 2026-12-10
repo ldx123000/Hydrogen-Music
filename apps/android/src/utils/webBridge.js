@@ -13,6 +13,7 @@
  *
  * 该模块通过副作用导入生效，必须早于任何组件求值。
  */
+import { resolveLegacyMusicFolders, scanFolderUris } from './androidMusicFolders.mjs'
 import { getDefaultSettings, normalizeSettings } from '../shared/settingsSchema'
 
 const SETTINGS_KEY = 'hm:web:settings'
@@ -88,6 +89,7 @@ function nativeLocalMusic() {
     }
 }
 
+const activeScans = new Map()
 const localMusicSubscribers = { files: new Set(), count: new Set() }
 
 /**
@@ -330,6 +332,24 @@ function readWebSettings() {
     }
 }
 
+async function readAndroidSettings() {
+    const settings = readWebSettings()
+    const local = settings.local
+    const plugin = nativeLocalMusic()
+    const needsGrant = value => value && !value.startsWith('content://')
+    if (!plugin || !(needsGrant(local.downloadFolder) || local.localFolder.some(needsGrant))) return settings
+    const { folders } = await plugin.getGrantedFolders()
+    // A picker or settings save may have completed during the native query.
+    const current = readWebSettings()
+    const migrated = resolveLegacyMusicFolders(current.local, folders)
+    if (current.local.downloadFolder !== migrated.downloadFolder ||
+        current.local.localFolder.some((value, index) => value !== migrated.localFolder[index])) {
+        current.local = migrated
+        writeWebSettings(current)
+    }
+    return current
+}
+
 function writeWebSettings(payload) {
     let parsed = payload
     if (typeof payload === 'string') {
@@ -398,11 +418,13 @@ function createWindowApiStub() {
                 window.dispatchEvent(new CustomEvent('hm:download-start'))
             } catch (_) { }
         },
-        download: fileObj => {
+        download: async fileObj => {
             const plugin = nativeMusicDownload()
             if (!plugin) return
             try {
-                plugin.download({
+                const { local } = await readAndroidSettings()
+                await plugin.download({
+                    folder: local.downloadFolder,
                     url: fileObj && fileObj.url,
                     name: fileObj && fileObj.name,
                     type: fileObj && fileObj.type,
@@ -412,18 +434,15 @@ function createWindowApiStub() {
                     coverUrl: fileObj && fileObj.coverUrl,
                     artists: (fileObj && fileObj.artists) || [],
                     album: fileObj && fileObj.album,
-                    saveLyricFile: readWebSettings()?.local?.downloadSaveLyricFile === true,
-                }).catch(error => {
-                    // 插件内部失败也会通过 downloadError 事件上报；这里只兜住调用本身失败
-                    const code = /noSavePath/.test(String(error && error.message)) ? 'noSavePath' : 'downloadFailed'
-                    emitDownload('error', code)
+                    saveLyricFile: local.downloadSaveLyricFile === true,
                 })
-            } catch (_) {
+            } catch (error) {
+                console.warn('[download]', error)
                 emitDownload('error', 'downloadFailed')
             }
         },
         downloadNext: callback => subscribeDownload('next', callback),
-        downloadProgress: callback => subscribeDownload('progress', callback),
+        downloadProgress: callback => subscribeDownload('progress', payload => callback({}, payload.percent)),
         downloadError: callback => subscribeDownload('error', callback),
         downloadPause: () => { const p = nativeMusicDownload(); if (p) p.pause().catch(() => {}) },
         downloadResume: () => { const p = nativeMusicDownload(); if (p) p.resume().catch(() => {}) },
@@ -436,21 +455,29 @@ function createWindowApiStub() {
         //   选目录 → 持久化授权 → DocumentsContract 递归 → MediaMetadataRetriever 读元数据
         // 事件接口（localMusicFiles / localMusicCount）保持同样的"订阅返回取消函数"契约，
         // 由下面的 emit 驱动，前端 locaMusic.js 不需要为安卓改写。
-        scanLocalMusic: params => {
+        scanLocalMusic: async params => {
             const plugin = nativeLocalMusic()
             if (!plugin) return
-            const type = (params && params.type) || 'local'
-            plugin.scan({ type })
-                .then(result => {
-                    const metadata = (result && result.metadata) || null
-                    emitLocalMusicCount(result && result.count ? result.count : 0)
-                    emitLocalMusicFiles(buildLocalMusicPayload(type, metadata, (result && result.count) || 0))
-                })
-                .catch(error => {
-                    // 没选目录 / 授权失效：给出可读提示，前端不会一直等
-                    emitLocalMusicCount(0)
-                    emitLocalMusicFiles(buildLocalMusicPayload(type, null, 0, String(error && error.message || error)))
-                })
+            const type = params?.type || 'local'
+            if (!params?.refresh && activeScans.has(type)) return
+            const request = {}
+            activeScans.set(type, request)
+            try {
+                const { local } = await readAndroidSettings()
+                if (activeScans.get(type) !== request) return
+                const result = await plugin.scan({ type, folders: scanFolderUris(local, type) })
+                if (activeScans.get(type) !== request) return
+                const payload = buildLocalMusicPayload(type, result.metadata, result.count)
+                payload.unavailable = result.unavailable || []
+                emitLocalMusicCount(result.count)
+                emitLocalMusicFiles(payload)
+            } catch (error) {
+                if (activeScans.get(type) === request) {
+                    emitLocalMusicFiles(buildLocalMusicPayload(type, null, 0, String(error.message || error)))
+                }
+            } finally {
+                if (activeScans.get(type) === request) activeScans.delete(type)
+            }
         },
         localMusicFiles: callback => subscribeLocalMusic('files', callback),
         localMusicCount: callback => subscribeLocalMusic('count', callback),
@@ -487,7 +514,7 @@ function createWindowApiStub() {
                 .catch(() => null)
         },
         readLocalAudioBuffer: () => resolved(null),
-        clearLocalMusicData: noop,
+        clearLocalMusicData: type => activeScans.delete(type),
         persistLocalMusicDerived: noop,
         getPathForFile: file => (file && typeof file.name === 'string' ? file.name : ''),
         // 本地歌曲的播放地址。
@@ -530,7 +557,7 @@ function createWindowApiStub() {
         lyricControl: unsubscribeStub,
 
         // ---- 设置：用 localStorage 持久化，保证设置页可用 ----
-        getSettings: () => readWebSettings(),
+        getSettings: readAndroidSettings,
         setSettings: payload => writeWebSettings(payload),
         getSystemFonts: () => resolved([]),
         openDirectory: () => resolved(null),

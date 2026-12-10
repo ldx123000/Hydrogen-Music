@@ -1,11 +1,15 @@
 package com.hydrogen.music;
 
-import android.app.Activity;
-import android.content.SharedPreferences;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
+import android.util.Log;
 import android.util.Base64;
+import android.util.AtomicFile;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -17,6 +21,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
@@ -44,9 +49,6 @@ import java.util.Locale;
 @CapacitorPlugin(name = "MusicDownload")
 public class MusicDownloadPlugin extends Plugin {
 
-    private static final String PREFS = "hydrogen_local_music";
-    private static final String KEY_TREE_URI = "tree_uri";
-
     private static final int BUFFER_SIZE = 64 * 1024;
 
     /** 取消/暂停标志按歌曲 id 记录（同一时刻只会有一个下载在跑）。 */
@@ -54,11 +56,14 @@ public class MusicDownloadPlugin extends Plugin {
     private static volatile boolean cancelRequested = false;
     private static volatile boolean pauseRequested = false;
 
-    private SharedPreferences prefs() {
-        return getContext().getSharedPreferences(PREFS, Activity.MODE_PRIVATE);
-    }
-
     // ---------------------------------------------------------------- 对外方法
+
+    @PluginMethod
+    public void getStorageSupport(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("publicDownloads", Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q);
+        call.resolve(result);
+    }
 
     @PluginMethod
     public void download(PluginCall call) {
@@ -72,11 +77,9 @@ public class MusicDownloadPlugin extends Plugin {
         final String lyricText = extractLyric(call);
         final boolean saveLyricFile = Boolean.TRUE.equals(call.getBoolean("saveLyricFile", false));
 
-        final String treeUriString = prefs().getString(KEY_TREE_URI, null);
-        // Android 10+ 走 MediaStore 直接写公共「下载」目录，不需要用户先授权目录；
-        // 低版本没有 MediaStore.Downloads，才要求先在设置里选一个目录。
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
-                && (treeUriString == null || treeUriString.isEmpty())) {
+        final String folder = call.getString("folder");
+        final Uri tree = folder == null || folder.isEmpty() ? null : Uri.parse(folder);
+        if (tree == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             notifyError("noSavePath");
             call.resolve();
             return;
@@ -85,7 +88,7 @@ public class MusicDownloadPlugin extends Plugin {
         // 结果先回给 JS，真正的下载在后台线程继续（与桌面端"下载是异步长任务"一致）
         call.resolve();
 
-        new Thread(() -> runDownload(url, name, type, id, album, coverUrl, artists, lyricText, saveLyricFile, treeUriString)).start();
+        new Thread(() -> runDownload(url, name, type, id, album, coverUrl, artists, lyricText, saveLyricFile, tree)).start();
     }
 
     @PluginMethod
@@ -111,13 +114,21 @@ public class MusicDownloadPlugin extends Plugin {
 
     private void runDownload(String url, String name, String type, String id, String album,
                              String coverUrl, String artists, String lyricText,
-                             boolean saveLyricFile, String treeUriString) {
+                             boolean saveLyricFile, Uri tree) {
         activeId = id;
         cancelRequested = false;
         pauseRequested = false;
 
         File tempFile = null;
         try {
+            if (tree != null) {
+                try {
+                    MusicDocuments.requireDirectory(getContext().getContentResolver(), tree, true);
+                } catch (Exception error) {
+                    notifyError("saveFailed:" + error.getMessage());
+                    return;
+                }
+            }
             String ext = normalizeExt(type);
             String fileName = sanitizeFileName(name) + "." + ext;
             tempFile = new File(getContext().getCacheDir(), "hm_dl_" + System.currentTimeMillis() + "." + ext);
@@ -142,64 +153,35 @@ public class MusicDownloadPlugin extends Plugin {
                 // 标签写入失败不影响文件本身可用
             }
 
-            // 2b) 一并存一张同名封面图片。
-            // 网易云这类源把封面放在接口里、不写进音频文件；只写内嵌标签的话，
-            // 像 flac 这种标签结构写失败时封面就彻底丢了，本地列表/播放器就"没有专辑图"。
-            // 但封面**不能**再写进公共媒体库：MediaStore 里的 image/jpeg 会被系统图库
-            // 索引，用户相册里就会冒出一堆专辑封面（实测泄漏）。
-            // 改为存应用私有目录 covers/<相对目录>/<歌名>.jpg，
-            // 由 LocalMusicPlugin.readSidecarCover 在 MediaStore 查不到时回退读取。
-            if (coverBytes != null && coverBytes.length > 0) {
-                writePrivateCover(coverBytes, treeUriString, sanitizeFileName(name));
-            }
-
-            // 3) 落盘到用户选择的目录。
-            //    只要设置里选过目录（SAF 授权），就一律写那里 —— 否则会出现
-            //    "设置成 music1 却仍写进 Download、删掉 Download 还会被系统重建"（实测）。
-            //    没选过目录时：Android 10+ 回退 MediaStore 公共 Download（开箱可用），
-            //    低版本没有 MediaStore.Downloads，只能提示先去设置里选目录。
-            String copyError;
-            Uri savedUri = null;
-            boolean hasUserDir = treeUriString != null && !treeUriString.isEmpty();
-            if (hasUserDir) {
-                copyError = copyToTree(treeUriString, tempFile, fileName);
-                // SAF 写入不会被系统自动索引，立刻通知一次扫描，
-                // 否则"下载完成却在本地面板里看不到"（实测）。
-                if (copyError == null) requestMediaScan(treeUriString, fileName);
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                savedUri = copyToMediaStoreDownloads(tempFile, fileName);
-                copyError = savedUri == null ? "mediaStoreFailed" : null;
-            } else {
-                copyError = "noSavePath";
-            }
-            if (copyError != null) {
-                // 带上真实原因，前端提示与排查都靠它
-                notifyError("saveFailed:" + copyError);
+            Uri saved;
+            try (InputStream audio = new java.io.FileInputStream(tempFile)) {
+                saved = saveToDestination(tree, fileName, audio);
+            } catch (Exception error) {
+                notifyError("saveFailed:" + error.getMessage());
                 return;
             }
 
-            // 3b) 通知系统重新索引这个文件。
-            // 文件是先落盘、之后才写入 ID3/封面标签的，MediaStore 的元数据缓存里
-            // 没有封面；不刷新的话 MediaMetadataRetriever.getEmbeddedPicture()
-            // 会一直返回空 —— 表现就是"音乐明明自带封面，App 里却显示没有"。
-            if (savedUri != null) {
+            if (coverBytes != null && coverBytes.length > 0) {
                 try {
-                    getContext().getContentResolver().update(
-                            savedUri, new android.content.ContentValues(), null, null);
-                } catch (Throwable ignored) { }
-            }
-
-
-            // 4) 可选：同时落一个同名 .lrc（与音频用同一条落盘路径，否则会写不进去）
-            if (saveLyricFile && lyricText != null && !lyricText.isEmpty()) {
-                File lrc = new File(getContext().getCacheDir(), "hm_dl_" + System.currentTimeMillis() + ".lrc");
-                try (FileOutputStream fos = new FileOutputStream(lrc)) {
-                    fos.write(lyricText.getBytes("UTF-8"));
+                    writePrivateCover(saved, coverBytes);
+                } catch (Exception error) {
+                    Log.w("MusicDownload", "Could not save cover for " + saved, error);
                 }
-                String lrcName = sanitizeFileName(name) + ".lrc";
-                saveToDestination(treeUriString, lrc, lrcName);
-                //noinspection ResultOfMethodCallIgnored
-                lrc.delete();
+            }
+            if (saveLyricFile && lyricText != null && !lyricText.isEmpty()) {
+                try {
+                    String actualName = MusicDocuments.displayName(getContext().getContentResolver(), saved);
+                    int dot = actualName.lastIndexOf('.');
+                    String lyricName = (dot > 0 ? actualName.substring(0, dot) : actualName) + ".lrc";
+                    try (InputStream lyrics = new java.io.ByteArrayInputStream(lyricText.getBytes("UTF-8"))) {
+                        Uri lyric = saveToDestination(tree, lyricName, lyrics);
+                        getContext().getSharedPreferences("download_lyrics", Context.MODE_PRIVATE).edit()
+                                .putString(MusicDocuments.assetKey(getContext(), saved), lyric.toString()).apply();
+                    }
+                } catch (Exception error) {
+                    Log.w("MusicDownload", "Could not save lyrics for " + saved, error);
+                    notifyError("lyricSaveFailed");
+                }
             }
 
             notifyNext();
@@ -270,165 +252,54 @@ public class MusicDownloadPlugin extends Plugin {
         }
     }
 
-    /** 把 SAF 目录下刚写入的文件交给媒体扫描器索引（拿不到绝对路径时静默跳过）。 */
-    private void requestMediaScan(String treeUriString, String displayName) {
+    private void writePrivateCover(Uri audio, byte[] bytes) throws IOException {
+        File cover = MusicDocuments.coverFile(getContext(), audio);
+        AtomicFile file = new AtomicFile(cover);
+        FileOutputStream out = file.startWrite();
         try {
-            String rel = resolveRelPathFromTree(treeUriString);
-            if (rel == null) return;
-            java.io.File root = android.os.Environment.getExternalStorageDirectory();
-            String abs = new java.io.File(root, rel + displayName).getAbsolutePath();
-            android.media.MediaScannerConnection.scanFile(getContext(), new String[] { abs }, null, null);
-        } catch (Throwable ignored) { }
-    }
-
-    /**
-     * 解析 SAF 授权目录对应的 MediaStore 相对路径（形如 "music1/"）。
-     * 拿不到时返回 null，调用方回退到公共 Download。
-     */
-    private String resolveRelPathFromTree(String treeUriString) {
-        if (treeUriString == null || treeUriString.isEmpty()) return null;
-        try {
-            String docId = DocumentsContract.getTreeDocumentId(Uri.parse(treeUriString));
-            if (docId == null) return null;
-            int colon = docId.indexOf(':');
-            String rel = (colon >= 0 ? docId.substring(colon + 1) : docId).trim();
-            while (rel.startsWith("/")) rel = rel.substring(1);
-            if (rel.isEmpty()) return null;
-            return rel.endsWith("/") ? rel : rel + "/";
-        } catch (Throwable ignored) {
-            return null;
+            out.write(bytes);
+            file.finishWrite(out);
+        } catch (IOException error) {
+            file.failWrite(out);
+            throw error;
         }
     }
 
-    /**
-     * 应用私有的封面目录：covers/<相对目录>/。
-     * 子目录结构与音频在媒体库里的 RELATIVE_PATH 保持一致，读取时才能一一对上；
-     * 放在应用私有外部目录里系统图库不会索引，封面就不会出现在相册。
-     */
-    private File privateCoverDir(String treeUriString) {
-        File base = getContext().getExternalFilesDir("covers");
-        if (base == null) base = new File(getContext().getFilesDir(), "covers");
-        String rel = resolveRelPathFromTree(treeUriString);
-        if (rel == null) rel = android.os.Environment.DIRECTORY_DOWNLOADS + "/";
-        String cleaned = rel.replaceAll("^/+|/+$", "");
-        File dir = cleaned.isEmpty() ? base : new File(base, cleaned.replace('/', File.separatorChar));
-        //noinspection ResultOfMethodCallIgnored
-        if (!dir.exists()) dir.mkdirs();
-        return dir;
-    }
-
-    /** 把封面写进应用私有目录（不进 MediaStore，因此不会出现在系统相册）。 */
-    private void writePrivateCover(byte[] data, String treeUriString, String baseName) {
+    private Uri saveToDestination(Uri tree, String name, InputStream source) throws IOException {
+        ContentResolver resolver = getContext().getContentResolver();
+        Uri created;
+        if (tree != null) {
+            created = DocumentsContract.createDocument(resolver, MusicDocuments.root(tree), guessMime(name), name);
+        } else {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, guessMime(name));
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            created = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        }
+        if (created == null) throw new IOException("Could not create " + name);
         try {
-            File dir = privateCoverDir(treeUriString);
-            File coverFile = new File(dir, baseName + ".jpg");
-            try (FileOutputStream fos = new FileOutputStream(coverFile)) {
-                fos.write(data);
+            try (OutputStream out = resolver.openOutputStream(created, "w")) {
+                if (out == null) throw new IOException("Could not open " + name);
+                byte[] buffer = new byte[BUFFER_SIZE];
+                int len;
+                while ((len = source.read(buffer)) != -1) out.write(buffer, 0, len);
             }
-        } catch (Throwable ignored) {
-            // 封面存不下不影响音频本身可用
-        }
-    }
-
-    /**
-     * 侧车文件（目前只有歌词）的落盘入口：有用户目录就走 SAF，
-     * 否则 Android 10+ 回退 MediaStore，低版本返回 false。
-     */
-    private boolean saveToDestination(String treeUriString, File source, String displayName) {
-        boolean hasUserDir = treeUriString != null && !treeUriString.isEmpty();
-        if (hasUserDir) {
-            return copyToTree(treeUriString, source, displayName) == null;
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return copyToMediaStoreDownloads(source, displayName) != null;
-        }
-        return false;
-    }
-
-    /**
-     * 写入系统公共「下载」目录（Android 10+）。
-     *
-     * 为什么用 MediaStore 而不是 SAF：
-     *   SAF 要求用户先授权一个目录，而授权到不支持写入的 provider（实测第三方下载器的
-     *   provider 能读不能写）时，会出现"选了目录却存不进去"。MediaStore.Downloads 直接写
-     *   公共 Download 目录，不需要任何存储权限（Android 10+ 分区存储下由系统代管），
-     *   行为稳定且可预期。
-     *
-     * @return 成功返回写入条目的 content URI；失败返回 null
-     */
-    private Uri copyToMediaStoreDownloads(File source, String displayName) {
-        Uri collection = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI;
-        Uri item = null;
-        try {
-            android.content.ContentValues values = new android.content.ContentValues();
-            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName);
-            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, guessMime(displayName));
-            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
-                    android.os.Environment.DIRECTORY_DOWNLOADS);
-            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
-
-            item = getContext().getContentResolver().insert(collection, values);
-            if (item == null) return null;
-
-            try (InputStream in = new java.io.FileInputStream(source)) {
-                OutputStream out = getContext().getContentResolver().openOutputStream(item, "w");
-                if (out == null) return null;
-                try {
-                    byte[] buffer = new byte[BUFFER_SIZE];
-                    int len;
-                    while ((len = in.read(buffer)) > 0) out.write(buffer, 0, len);
-                    out.flush();
-                } finally {
-                    try { out.close(); } catch (Throwable ignored) { }
-                }
+            if (tree == null) {
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                if (resolver.update(created, done, null, null) != 1) throw new IOException("Could not publish " + name);
             }
-
-            // 清除 pending，文件才会对其它应用可见
-            android.content.ContentValues done = new android.content.ContentValues();
-            done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
-            getContext().getContentResolver().update(item, done, null, null);
-            return item;
-        } catch (Throwable error) {
-            // 写入失败时清掉半成品，避免在下载目录里留下空文件
+            return created;
+        } catch (Exception error) {
             try {
-                if (item != null) getContext().getContentResolver().delete(item, null, null);
-            } catch (Throwable ignored) { }
-            return null;
-        }
-    }
-
-    /** 把文件复制到 SAF 授权目录下的根（低版本回退路径）。失败时把真实原因带回去。 */
-    private String copyToTree(String treeUriString, File source, String displayName) {
-        try {
-            Uri treeUri = Uri.parse(treeUriString);
-            String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-            if (rootDocId == null) return "noRootDocId";
-
-            Uri targetDir = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId);
-            Uri created;
-            try {
-                created = DocumentsContract.createDocument(
-                        getContext().getContentResolver(), targetDir, guessMime(displayName), displayName);
-            } catch (Throwable error) {
-                return "createDocument:" + error.getClass().getSimpleName() + ":" + error.getMessage();
+                if (tree == null) resolver.delete(created, null, null);
+                else DocumentsContract.deleteDocument(resolver, created);
+            } catch (Exception cleanupError) {
+                error.addSuppressed(cleanupError);
             }
-            if (created == null) return "createDocumentReturnedNull";
-
-            try (InputStream in = new java.io.FileInputStream(source)) {
-                OutputStream out = getContext().getContentResolver().openOutputStream(created, "w");
-                if (out == null) return "openOutputStreamNull";
-                try {
-                    byte[] buffer = new byte[BUFFER_SIZE];
-                    int len;
-                    while ((len = in.read(buffer)) > 0) out.write(buffer, 0, len);
-                    out.flush();
-                } finally {
-                    try { out.close(); } catch (Throwable ignored) { }
-                }
-            }
-            return null;   // null = 成功
-        } catch (Throwable error) {
-            return "copy:" + error.getClass().getSimpleName() + ":" + error.getMessage();
+            throw error;
         }
     }
 

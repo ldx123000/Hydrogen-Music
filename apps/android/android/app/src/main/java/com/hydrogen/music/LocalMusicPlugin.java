@@ -1,6 +1,8 @@
 package com.hydrogen.music;
 
 import android.app.Activity;
+import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.UriPermission;
@@ -12,6 +14,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.provider.DocumentsContract.Document;
+import android.util.AtomicFile;
 import android.util.Base64;
 
 import com.getcapacitor.JSArray;
@@ -24,6 +28,15 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.FileInputStream;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.ArrayDeque;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ConcurrentHashMap;
+import android.util.Log;
+import android.provider.MediaStore;
 import java.io.InputStream;
 import java.util.HashSet;
 import java.util.Locale;
@@ -50,7 +63,7 @@ import java.util.UUID;
  *   LocalMusic.pickFolder()   → 打开目录选择器；resolve { uri, name }
  *   LocalMusic.getFolder()    → 返回已授权目录 { uri, name }，未设置时返回 {}
  *   LocalMusic.clearFolder()  → 清除授权
- *   LocalMusic.scan({ type }) → 扫描；resolve { type, count, metadata }
+ *   LocalMusic.scan({ type, folders }) → 扫描；resolve { type, count, metadata }
  */
 @CapacitorPlugin(name = "LocalMusic")
 public class LocalMusicPlugin extends Plugin {
@@ -58,6 +71,7 @@ public class LocalMusicPlugin extends Plugin {
     private static final String PREFS = "hydrogen_local_music";
     private static final String KEY_TREE_URI = "tree_uri";
     private static final String KEY_TREE_NAME = "tree_name";
+    private final Map<Uri, Map<Uri, Uri>> scannedParents = new ConcurrentHashMap<>();
 
     /** 支持的音频扩展名（与桌面端 dirTree 的 MUSIC_TYPES 对齐）。 */
     private static final Set<String> AUDIO_EXT = new HashSet<>();
@@ -117,19 +131,45 @@ public class LocalMusicPlugin extends Plugin {
             return;
         }
 
-        // 持久化授权，否则应用重启后就读不到了
+        boolean download = "download".equals(call.getString("type"));
+        int flags = result.getData().getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | (download ? Intent.FLAG_GRANT_WRITE_URI_PERMISSION : 0));
+        String name;
         try {
-            getContext().getContentResolver().takePersistableUriPermission(
-                    treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-        } catch (Throwable ignored) { }
-
-        String name = displayNameOf(treeUri);
+            getContext().getContentResolver().takePersistableUriPermission(treeUri, flags);
+            name = MusicDocuments.requireDirectory(getContext().getContentResolver(), treeUri, download);
+        } catch (Exception error) {
+            call.reject("folder-unavailable", error);
+            return;
+        }
+        // Keep the last picker result for getFolder callers. Scan and download use their own settings.
         prefs().edit().putString(KEY_TREE_URI, treeUri.toString()).putString(KEY_TREE_NAME, name).apply();
 
         JSObject ret = new JSObject();
         ret.put("uri", treeUri.toString());
         ret.put("name", name);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getGrantedFolders(PluginCall call) {
+        JSArray folders = new JSArray();
+        for (UriPermission grant : getContext().getContentResolver().getPersistedUriPermissions()) {
+            Uri tree = grant.getUri();
+            if (!grant.isReadPermission() || !DocumentsContract.isTreeUri(tree)) continue;
+            try {
+                JSObject folder = new JSObject();
+                folder.put("uri", tree.toString());
+                folder.put("name", MusicDocuments.displayName(getContext().getContentResolver(), MusicDocuments.root(tree)));
+                folder.put("legacyName", displayNameOf(tree));
+                folders.put(folder);
+            } catch (Exception error) {
+                Log.w("LocalMusic", "Cannot resolve previously granted directory " + tree, error);
+            }
+        }
+        JSObject result = new JSObject();
+        result.put("folders", folders);
+        call.resolve(result);
     }
 
     @PluginMethod
@@ -170,33 +210,31 @@ public class LocalMusicPlugin extends Plugin {
         new Thread(() -> {
             MediaMetadataRetriever mmr = new MediaMetadataRetriever();
             final Uri mediaUri = Uri.parse(raw);
+            String dataUrl = null;
             try {
                 mmr.setDataSource(getContext(), mediaUri);
                 byte[] pic = mmr.getEmbeddedPicture();
-                JSObject ret = new JSObject();
                 if (pic != null && pic.length > 0) {
                     Bitmap bmp = BitmapFactory.decodeByteArray(pic, 0, pic.length);
                     if (bmp != null) {
                         ByteArrayOutputStream bos = new ByteArrayOutputStream();
                         bmp.compress(Bitmap.CompressFormat.JPEG, 85, bos);
-                        ret.put("dataUrl", "data:image/jpeg;base64,"
-                                + Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
                         bmp.recycle();
-                    } else {
-                        ret.put("dataUrl", "");
+                        dataUrl = "data:image/jpeg;base64," + Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
                     }
-                } else {
-                    // 没内嵌封面就找同目录同名图片（网易云这类文件封面在接口里，不写进文件）
-                    String sidecar = readSidecarCover(mediaUri);
-                    ret.put("dataUrl", sidecar == null ? "" : sidecar);
                 }
-                call.resolve(ret);
-            } catch (Throwable error) {
-                JSObject ret = new JSObject();
-                ret.put("dataUrl", "");
-                call.resolve(ret);
+            } catch (RuntimeException error) {
+                Log.d("LocalMusic", "Could not read embedded cover", error);
             } finally {
-                try { mmr.release(); } catch (Throwable ignored) { }
+                try { mmr.release(); } catch (Exception ignored) { }
+            }
+            try {
+                if (dataUrl == null) dataUrl = readSidecarCover(mediaUri);
+                JSObject ret = new JSObject();
+                ret.put("dataUrl", dataUrl == null ? "" : dataUrl);
+                call.resolve(ret);
+            } catch (Exception error) {
+                call.reject("cover-read-failed", error);
             }
         }).start();
     }
@@ -288,220 +326,140 @@ public class LocalMusicPlugin extends Plugin {
         return result.isEmpty() ? null : result;
     }
 
-    /**
-     * 找音频同目录下的同名图片作为封面（.jpg/.jpeg/.png/.webp）。
-     *
-     * 优先用 MediaStore 查询（Android 10+ 分区存储下直接按路径读文件不可靠），
-     * 查不到再退回文件直读。
-     */
-    private String readSidecarCover(Uri uri) {
-        try {
-            String relPath = null;
-            String displayName = null;
-            // SAF provider 未必支持 MediaStore 列，查询失败后按 document id 定位私有封面。
-            try (Cursor cursor = getContext().getContentResolver().query(uri,
-                    new String[] {
-                            android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
-                            android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
-                    }, null, null, null)) {
-                if (cursor != null && cursor.moveToFirst()) {
-                    relPath = cursor.isNull(0) ? null : cursor.getString(0);
-                    displayName = cursor.isNull(1) ? null : cursor.getString(1);
-                }
-            } catch (Throwable ignored) { }
-            if (DocumentsContract.isDocumentUri(getContext(), uri)) {
-                String docId = DocumentsContract.getDocumentId(uri);
-                int colon = docId.indexOf(':');
-                if (colon >= 0) {
-                    String relativeFile = docId.substring(colon + 1);
-                    int slash = relativeFile.lastIndexOf('/');
-                    if (relPath == null && slash >= 0) relPath = relativeFile.substring(0, slash + 1);
-                    if (displayName == null) displayName = relativeFile.substring(slash + 1);
-                }
+    private String readSidecarCover(Uri audio) throws IOException {
+        File cover = MusicDocuments.coverFile(getContext(), audio);
+        byte[] data;
+        if (cover.isFile()) {
+            data = new AtomicFile(cover).readFully();
+        } else if ((cover = legacyCover(audio)) != null) {
+            try (InputStream in = new FileInputStream(cover)) {
+                data = readBytes(in);
             }
-            if (displayName == null || displayName.isEmpty()) return null;
-            String base = stripExtension(displayName);
-            if (relPath == null) relPath = "";
-
-            for (String ext : new String[] { ".jpg", ".jpeg", ".png", ".webp" }) {
-                File coverFile = privateCoverFile(relPath, base + ext);
-                byte[] data = coverFile != null && coverFile.isFile() ? readBytesFromFile(coverFile) : null;
-                if (data == null || data.length == 0) {
-                    Uri found = findInMediaStore(relPath, base + ext);
-                    data = found == null ? null : readBytesFromUri(found);
-                }
-                if (data == null || data.length == 0) continue;
-                String mime = ext.equals(".png") ? "image/png"
-                        : ext.equals(".webp") ? "image/webp" : "image/jpeg";
-                return "data:" + mime + ";base64," + Base64.encodeToString(data, Base64.NO_WRAP);
-            }
-        } catch (Throwable ignored) { }
-        return null;
+        } else {
+            Uri sibling = findSidecar(audio, ".jpg", ".jpeg", ".png", ".webp");
+            if (sibling == null) return null;
+            data = readBytesFromUri(sibling);
+        }
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        if (options.outMimeType == null) return null;
+        return "data:" + options.outMimeType + ";base64," + Base64.encodeToString(data, Base64.NO_WRAP);
     }
 
-    /**
-     * 用户设置的下载目录名（取最后一级）；未设置时回退公共 Download。
-     * 下载端会优先写进这个目录，扫描「下载管理」时必须用同一个名字过滤，
-     * 否则目录改了就会一首也扫不到。
-     */
-    private String resolveConfiguredDirName() {
-        String uriString = prefs().getString(KEY_TREE_URI, null);
-        if (uriString != null && !uriString.isEmpty()) {
+    // Earlier APKs stored <relative path>/<stem>.jpg on primary storage, without a document key.
+    private File legacyCover(Uri audio) throws IOException {
+        String path;
+        if ("com.android.externalstorage.documents".equals(audio.getAuthority())) {
+            String id = DocumentsContract.getDocumentId(audio);
+            if (!id.startsWith("primary:")) return null;
+            path = id.substring("primary:".length());
+        } else if (MediaStore.AUTHORITY.equals(audio.getAuthority())) {
+            String[] columns = { MediaStore.MediaColumns.VOLUME_NAME, MediaStore.MediaColumns.RELATIVE_PATH,
+                    OpenableColumns.DISPLAY_NAME };
+            try (Cursor row = getContext().getContentResolver().query(audio, columns, null, null, null)) {
+                if (row == null || !row.moveToFirst() || !MediaStore.VOLUME_EXTERNAL_PRIMARY.equals(row.getString(0))) return null;
+                path = row.getString(1) + row.getString(2);
+            }
+        } else {
+            return null;
+        }
+        File base = getContext().getExternalFilesDir("covers");
+        if (base == null) base = new File(getContext().getFilesDir(), "covers");
+        int dot = path.lastIndexOf('.');
+        if (dot <= path.lastIndexOf('/')) return null;
+        File file = new File(base, path.substring(0, dot) + ".jpg").getCanonicalFile();
+        return file.getPath().startsWith(base.getCanonicalPath() + File.separator) && file.isFile() ? file : null;
+    }
+
+    private String readSidecarLyric(Uri audio) throws IOException {
+        String saved = getContext().getSharedPreferences("download_lyrics", Activity.MODE_PRIVATE)
+                .getString(MusicDocuments.assetKey(getContext(), audio), null);
+        if (saved != null) {
             try {
-                String docId = DocumentsContract.getTreeDocumentId(Uri.parse(uriString));
-                if (docId != null) {
-                    int colon = docId.indexOf(':');
-                    String rel = (colon >= 0 ? docId.substring(colon + 1) : docId).trim();
-                    rel = rel.replaceAll("^/+|/+$", "");
-                    if (!rel.isEmpty()) {
-                        int slash = rel.lastIndexOf('/');
-                        return slash >= 0 ? rel.substring(slash + 1) : rel;
+                return new String(readBytesFromUri(Uri.parse(saved)), StandardCharsets.UTF_8);
+            } catch (java.io.FileNotFoundException | SecurityException error) {
+                Log.d("LocalMusic", "Saved lyric URI is no longer accessible", error);
+            }
+        }
+        Uri sibling = findSidecar(audio, ".lrc");
+        return sibling == null ? null : new String(readBytesFromUri(sibling), StandardCharsets.UTF_8);
+    }
+
+    private byte[] readBytesFromUri(Uri uri) throws IOException {
+        try (InputStream in = getContext().getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("Could not open " + uri);
+            return readBytes(in);
+        }
+    }
+
+    private byte[] readBytes(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[16 * 1024];
+        int len;
+        while ((len = in.read(buffer)) != -1) out.write(buffer, 0, len);
+        return out.toByteArray();
+    }
+
+    private Uri findSidecar(Uri audio, String... extensions) throws IOException {
+        ContentResolver resolver = getContext().getContentResolver();
+        String name = MusicDocuments.displayName(resolver, audio);
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        if (MediaStore.AUTHORITY.equals(audio.getAuthority())) {
+            String[] columns = { MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.VOLUME_NAME };
+            try (Cursor row = resolver.query(audio, columns, null, null, null)) {
+                if (row == null || !row.moveToFirst()) return null;
+                Uri files = MediaStore.Files.getContentUri(row.getString(1));
+                String where = MediaStore.MediaColumns.RELATIVE_PATH + "=? AND "
+                        + MediaStore.MediaColumns.DISPLAY_NAME + "=? COLLATE NOCASE";
+                for (String ext : extensions) {
+                    try (Cursor matches = resolver.query(files, new String[]{ MediaStore.MediaColumns._ID },
+                            where, new String[]{ row.getString(0), base + ext }, null)) {
+                        if (matches != null && matches.moveToFirst()) return ContentUris.withAppendedId(files, matches.getLong(0));
                     }
                 }
-            } catch (Throwable ignored) { }
-        }
-        return android.os.Environment.DIRECTORY_DOWNLOADS;
-    }
-
-    /** 应用私有封面目录里的同名图片：covers/<相对目录>/<文件名>；路径非法时返回 null。 */
-    private File privateCoverFile(String relPath, String fileName) {
-        try {
-            File base = getContext().getExternalFilesDir("covers");
-            if (base == null) base = new File(getContext().getFilesDir(), "covers");
-            String cleaned = relPath == null ? "" : relPath.replaceAll("^/+|/+$", "");
-            File dir = cleaned.isEmpty() ? base : new File(base, cleaned.replace('/', File.separatorChar));
-            return new File(dir, fileName);
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    /** 读整个文件的字节；失败返回 null。 */
-    private byte[] readBytesFromFile(File file) {
-        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buffer = new byte[16 * 1024];
-            int len;
-            while ((len = in.read(buffer)) > 0) out.write(buffer, 0, len);
-            return out.toByteArray();
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    /** 在 MediaStore.Files 里按相对目录 + 文件名找文件。 */
-    private Uri findInMediaStore(String relativePath, String fileName) {
-        try {
-            Uri collection = android.provider.MediaStore.Files.getContentUri("external");
-            String selection = android.provider.MediaStore.Files.FileColumns.RELATIVE_PATH + "=? AND "
-                    + android.provider.MediaStore.Files.FileColumns.DISPLAY_NAME + "=?";
-            String[] args = new String[] { relativePath == null ? "" : relativePath, fileName };
-            try (Cursor cursor = getContext().getContentResolver().query(collection,
-                    new String[] { android.provider.MediaStore.Files.FileColumns._ID },
-                    selection, args, null)) {
-                if (cursor != null && cursor.moveToFirst()) {
-                    long id = cursor.getLong(0);
-                    return android.content.ContentUris.withAppendedId(collection, id);
-                }
             }
-        } catch (Throwable ignored) { }
-        return null;
-    }
-
-    /** 通过 content:// 读全部字节（分区存储下唯一可靠的方式）。 */
-    private byte[] readBytesFromUri(Uri uri) {
-        try (InputStream in = getContext().getContentResolver().openInputStream(uri)) {
-            if (in == null) return null;
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buffer = new byte[32 * 1024];
-            int len;
-            while ((len = in.read(buffer)) > 0) bos.write(buffer, 0, len);
-            return bos.toByteArray();
-        } catch (Throwable ignored) {
             return null;
         }
-    }
 
-    /** 找音频同目录下的同名 .lrc。 */
-    private String readSidecarLyric(Uri uri) {
-        try {
-            java.io.File audio = resolveExternalFile(uri);
-            if (audio == null) return null;
-            java.io.File dir = audio.getParentFile();
-            if (dir == null) return null;
-            java.io.File lrc = new java.io.File(dir, stripExtension(audio.getName()) + ".lrc");
-            if (!lrc.exists()) return null;
-            byte[] data = readFileBytes(lrc);
-            return data == null ? null : new String(data, "UTF-8");
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    private static String stripExtension(String fileName) {
-        if (fileName == null) return "";
-        int dot = fileName.lastIndexOf('.');
-        return dot > 0 ? fileName.substring(0, dot) : fileName;
-    }
-
-    private byte[] readFileBytes(java.io.File file) {
-        try (InputStream in = new java.io.FileInputStream(file)) {
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buffer = new byte[32 * 1024];
-            int len;
-            while ((len = in.read(buffer)) > 0) bos.write(buffer, 0, len);
-            return bos.toByteArray();
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    /**
-     * 把音频的 content:// 换成真实文件路径。
-     *
-     * Android 10+ 分区存储下 MediaStore 的 DATA 列对第三方不可见，
-     * 所以这里**用同一份 MediaStore 索引反查**：先拿这首音频的
-     * RELATIVE_PATH 与 DISPLAY_NAME，再拼出同目录侧车文件（.lrc / 同名图片）
-     * 并用 MediaStore 的查询确认它存在、拿到它的真实读取方式。
-     *
-     * 因此本方法返回的是"音频所在目录 + 基名"，调用方再去拼侧车文件名。
-     * （真正的字节读取统一走 ContentResolver / MediaStore，不依赖文件路径权限。）
-     */
-    private java.io.File resolveExternalFile(Uri uri) {
-        String authority = uri.getAuthority();
-        try {
-            if (authority != null && authority.startsWith("media")) {
-                // 反查该音频在公共存储里的相对目录 + 显示名
-                try (Cursor cursor = getContext().getContentResolver().query(uri,
-                        new String[] {
-                                android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
-                                android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
-                        }, null, null, null)) {
-                    if (cursor != null && cursor.moveToFirst()) {
-                        String rel = cursor.isNull(0) ? "" : cursor.getString(0);
-                        String name = cursor.isNull(1) ? "" : cursor.getString(1);
-                        if (!name.isEmpty()) {
-                            if (rel == null) rel = "";
-                            // 仅用于拼出同级文件名，本身不直接做文件 IO
-                            return new java.io.File(
-                                    android.os.Environment.getExternalStorageDirectory(), rel + name);
+        // A document ID is opaque. Use the parent recorded by the scan, or locate it under the grant on cold playback.
+        Uri tree = DocumentsContract.buildTreeDocumentUri(audio.getAuthority(), DocumentsContract.getTreeDocumentId(audio));
+        Map<Uri, Uri> parents = scannedParents.get(tree);
+        Uri knownParent = parents == null ? null : parents.get(audio);
+        ArrayDeque<Uri> directories = new ArrayDeque<>();
+        directories.add(knownParent == null ? MusicDocuments.root(tree) : knownParent);
+        Set<Uri> visited = new HashSet<>();
+        while (!directories.isEmpty()) {
+            Uri dir = directories.removeFirst();
+            if (!visited.add(dir)) continue;
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(dir));
+            boolean containsAudio = false;
+            Uri found = null;
+            int best = extensions.length;
+            String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE };
+            try (Cursor rows = resolver.query(children, columns, null, null, null)) {
+                if (rows == null) throw new IOException("Could not list " + dir);
+                while (rows.moveToNext()) {
+                    Uri child = DocumentsContract.buildDocumentUriUsingTree(tree, rows.getString(0));
+                    if (Document.MIME_TYPE_DIR.equals(rows.getString(2))) {
+                        if (knownParent == null) directories.addLast(child);
+                    } else if (audio.equals(child)) {
+                        containsAudio = true;
+                    } else {
+                        for (int i = 0; i < best; i++) {
+                            if ((base + extensions[i]).equalsIgnoreCase(rows.getString(1))) {
+                                found = child;
+                                best = i;
+                                break;
+                            }
                         }
                     }
                 }
-                return null;
             }
-
-            String docId = android.provider.DocumentsContract.getDocumentId(uri);
-            if (docId == null) return null;
-            int colon = docId.indexOf(':');
-            if (colon < 0) return null;
-            String prefix = docId.substring(0, colon);
-            String rel = docId.substring(colon + 1);
-            if (!"primary".equalsIgnoreCase(prefix)) return null;
-            return new java.io.File(android.os.Environment.getExternalStorageDirectory(), rel);
-        } catch (Throwable ignored) {
-            return null;
+            if (containsAudio) return found;
         }
+        return null;
     }
 
     /**
@@ -559,106 +517,69 @@ public class LocalMusicPlugin extends Plugin {
         return false;
     }
 
-    /** 提供方（authority）当前是否还装在机器上。 */
-    private boolean isProviderAvailable(String uriString) {
-        try {
-            String authority = Uri.parse(uriString).getAuthority();
-            if (authority == null) return false;
-            for (android.content.pm.ProviderInfo info : getContext().getPackageManager()
-                    .queryContentProviders(null, android.os.Process.myUid(), 0)) {
-                if (authority.equals(info.authority)) return true;
-            }
-            // queryContentProviders 只列本进程可见的，兜底再按包名/authority 解析一次
-            return getContext().getPackageManager().resolveContentProvider(authority, 0) != null;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    /** 清掉已失效的目录授权，并释放系统侧的持久化权限。 */
-    private void clearStaleFolder() {
-        try {
-            String uriString = prefs().getString(KEY_TREE_URI, null);
-            if (uriString != null) {
-                getContext().getContentResolver().releasePersistableUriPermission(
-                        Uri.parse(uriString),
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-            }
-        } catch (Throwable ignored) { }
-        prefs().edit().remove(KEY_TREE_URI).remove(KEY_TREE_NAME).apply();
-    }
-
-    // ---------------------------------------------------------------- 扫描
-
     @PluginMethod
     public void scan(PluginCall call) {
         final String type = call.getString("type", "local");
-
-        // 用户授权过目录时，直接遍历该目录（SAF），不依赖 MediaStore。
-        // 为什么不再优先 MediaStore：下载会写进用户自定义目录（如 music1），
-        // 系统媒体库对这种 SAF 写入迟迟不索引，MediaStore 查询会稳定返回 0 首
-        // （实测：主动扫描后仍"共0首"，文件在文件管理器里明明存在）。
-        String uriString = prefs().getString(KEY_TREE_URI, null);
-        boolean hasUserTree = uriString != null && !uriString.isEmpty()
-                && hasPersistedPermission(uriString) && isProviderAvailable(uriString);
-
-        // 没授权过目录时才回退 MediaStore（覆盖系统已索引的公共目录）。
-        if (!hasUserTree && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            new Thread(() -> {
-                try {
-                    JSObject metadata = scanViaMediaStore(type);
-                    JSObject ret = new JSObject();
-                    ret.put("type", type);
-                    ret.put("count", metadata.getInteger("count", 0));
-                    ret.put("metadata", metadata);
-                    call.resolve(ret);
-                } catch (Throwable error) {
-                    call.reject("scan-failed: " + error.getMessage());
-                }
-            }).start();
-            return;
-        }
-        if (uriString == null || !hasPersistedPermission(uriString)) {
-            clearStaleFolder();
-            call.reject("no-folder");
-            return;
-        }
-        if (!isProviderAvailable(uriString)) {
-            clearStaleFolder();
-            call.reject("provider-unavailable");
-            return;
-        }
-
-        // 读元数据是 IO 密集操作，放后台线程，避免卡住 UI
+        final JSArray folders = call.getArray("folders", new JSArray());
         new Thread(() -> {
             try {
-                Uri treeUri = Uri.parse(uriString);
-                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                Uri rootChildren = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId);
-
-                String rootName = prefs().getString(KEY_TREE_NAME, "");
-                if (rootName == null || rootName.isEmpty()) rootName = "本地音乐";
-
-                JSArray children = new JSArray();
-                int[] counter = new int[] { 0 };
-                walk(treeUri, rootChildren, children, counter, 0);
-
-                JSObject metadata = new JSObject();
-                metadata.put("id", UUID.randomUUID().toString());
-                metadata.put("name", rootName);
-                metadata.put("dirPath", treeUri.toString());
-                metadata.put("type", "folder");
-                metadata.put("children", children);
-
                 JSObject ret = new JSObject();
                 ret.put("type", type);
-                ret.put("count", counter[0]);
-                ret.put("metadata", metadata);
+                if (folders.length() == 0) {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                        call.reject("no-folder");
+                        return;
+                    }
+                    JSObject metadata = scanViaMediaStore(type);
+                    ret.put("metadata", metadata);
+                    ret.put("count", metadata.getInteger("count", 0));
+                } else {
+                    int count = 0;
+                    JSArray roots = new JSArray();
+                    JSArray unavailable = new JSArray();
+                    Set<String> seen = new HashSet<>();
+                    for (int i = 0; i < folders.length(); i++) {
+                        Uri tree = Uri.parse(folders.getString(i));
+                        try {
+                            String name = MusicDocuments.requireDirectory(getContext().getContentResolver(), tree, false);
+                            JSArray children = new JSArray();
+                            Map<Uri, Uri> parents = new HashMap<>();
+                            Set<String> scanned = new HashSet<>();
+                            int[] rootCount = {0};
+                            walk(tree, MusicDocuments.root(tree), children, rootCount, 0, seen, scanned, parents);
+                            seen.addAll(scanned);
+                            count += rootCount[0];
+                            scannedParents.put(tree, parents);
+                            roots.put(folderNode(name, tree.toString(), children));
+                        } catch (Exception error) {
+                            Log.w("LocalMusic", "Cannot scan " + tree, error);
+                            unavailable.put(tree.toString());
+                        }
+                    }
+                    if (roots.length() == 0) {
+                        call.reject("folder-unavailable");
+                        return;
+                    }
+                    ret.put("metadata", roots.length() == 1 ? roots.getJSONObject(0)
+                            : folderNode("本地音乐", "local:/", roots));
+                    ret.put("count", count);
+                    ret.put("unavailable", unavailable);
+                }
                 call.resolve(ret);
-            } catch (Throwable error) {
-                call.reject("scan-failed: " + error.getMessage());
+            } catch (Exception error) {
+                call.reject("scan-failed", error);
             }
         }).start();
+    }
+
+    private JSObject folderNode(String name, String uri, JSArray children) {
+        JSObject node = new JSObject();
+        node.put("id", UUID.randomUUID().toString());
+        node.put("name", name);
+        node.put("dirPath", uri);
+        node.put("type", "folder");
+        node.put("children", children);
+        return node;
     }
 
     /**
@@ -666,7 +587,9 @@ public class LocalMusicPlugin extends Plugin {
      *
      * @param depth 层级上限保护，避免异常的自引用目录导致无限递归
      */
-    private void walk(Uri treeUri, Uri childrenUri, JSArray out, int[] counter, int depth) {
+    private void walk(Uri treeUri, Uri parent, JSArray out, int[] counter, int depth,
+                      Set<String> seen, Set<String> scanned, Map<Uri, Uri> parents) throws IOException {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, DocumentsContract.getDocumentId(parent));
         if (depth > 24) return;
 
         Cursor cursor = null;
@@ -677,7 +600,7 @@ public class LocalMusicPlugin extends Plugin {
                     DocumentsContract.Document.COLUMN_MIME_TYPE,
                     DocumentsContract.Document.COLUMN_LAST_MODIFIED,
             }, null, null, null);
-            if (cursor == null) return;
+            if (cursor == null) throw new IOException("Unable to list " + parent);
 
             while (cursor.moveToNext()) {
                 String docId = cursor.getString(0);
@@ -698,21 +621,21 @@ public class LocalMusicPlugin extends Plugin {
                     folderNode.put("children", childArray);
                     out.put(folderNode);
 
-                    Uri grandChildren = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
-                    walk(treeUri, grandChildren, childArray, counter, depth + 1);
+                    walk(treeUri, docUri, childArray, counter, depth + 1, seen, scanned, parents);
                     continue;
                 }
 
                 if (!AUDIO_EXT.contains(extOf(name))) continue;
 
+                parents.put(docUri, parent);
+                String key = treeUri.getAuthority() + ":" + docId;
+                if (seen.contains(key) || !scanned.add(key)) continue;
                 JSObject node = buildSafMusicNode(docUri, name, modified);
                 if (node != null) {
                     out.put(node);
                     counter[0]++;
                 }
             }
-        } catch (Throwable ignored) {
-            // 单个目录读失败不影响其它目录
         } finally {
             if (cursor != null) { try { cursor.close(); } catch (Throwable ignored) { } }
         }
@@ -831,7 +754,9 @@ public class LocalMusicPlugin extends Plugin {
      */
 
     private JSObject scanViaMediaStore(String type) throws Exception {
-        Uri collection = android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+        boolean downloaded = "downloaded".equals(type);
+        Uri collection = downloaded ? MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                : MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
         String[] projection = new String[] {
                 android.provider.MediaStore.Audio.Media._ID,
                 android.provider.MediaStore.Audio.Media.DISPLAY_NAME,
@@ -843,18 +768,11 @@ public class LocalMusicPlugin extends Plugin {
                 android.provider.MediaStore.Audio.Media.DATE_MODIFIED,
                 android.provider.MediaStore.Audio.Media.IS_MUSIC,
         };
-        // 只取音乐；type=downloaded 时限定在用户设置的下载目录，
-        // 这样"下载管理"看到的就是下载来的那些歌，跟桌面端语义一致。
-        // 目录名从保存的 SAF tree URI 解析，未设置时回退公共 Download ——
-        // 否则把下载目录改成 music1 之后，这里仍按 Download 过滤就一首也扫不到。
-        String selection = android.provider.MediaStore.Audio.Media.IS_MUSIC + " != 0";
-        String downloadedDir = resolveConfiguredDirName();
-        if ("downloaded".equals(type)) {
-            selection += " AND " + android.provider.MediaStore.Audio.Media.RELATIVE_PATH + " LIKE ?";
-        }
-        String[] args = "downloaded".equals(type)
-                ? new String[] { "%" + downloadedDir + "/%" }
-                : null;
+        // 未选择 SAF 目录时，下载列表只显示公共 Download 下的音频。
+        String downloadedDir = android.os.Environment.DIRECTORY_DOWNLOADS;
+        String selection = downloaded ? MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?"
+                : MediaStore.Audio.Media.IS_MUSIC + " != 0";
+        String[] args = downloaded ? new String[] { downloadedDir + "/%" } : null;
 
         // 根节点 + 目录索引（按相对路径建树）
         JSObject rootNode = new JSObject();
@@ -894,8 +812,8 @@ public class LocalMusicPlugin extends Plugin {
                 String relPath = idxPath >= 0 && !cursor.isNull(idxPath) ? cursor.getString(idxPath) : "";
                 // 下载管理的根节点名就是「下载」目录时，不要再为它套一层同名文件夹，
                 // 否则会显示成 Download > Download > 歌曲。
-                if ("downloaded".equals(type) && !relPath.isEmpty()) {
-                    relPath = "";
+                if (downloaded && relPath.startsWith(downloadedDir + "/")) {
+                    relPath = relPath.substring(downloadedDir.length() + 1);
                 }
                 long modified = idxMod >= 0 && !cursor.isNull(idxMod) ? cursor.getLong(idxMod) * 1000L : 0L;
 
@@ -980,7 +898,6 @@ public class LocalMusicPlugin extends Plugin {
 
         String title = baseName, artist = "", album = "";
         long durationMs = 0;
-        String cover = null;
 
         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
         try {
@@ -996,27 +913,13 @@ public class LocalMusicPlugin extends Plugin {
                 try { durationMs = Long.parseLong(d.trim()); } catch (Throwable ignored) { }
             }
 
-            // 内嵌封面 → data URL（WebView 读不了 content:// 图片，必须转成内联数据）
-            try {
-                byte[] pic = mmr.getEmbeddedPicture();
-                if (pic != null && pic.length > 0) {
-                    Bitmap bmp = BitmapFactory.decodeByteArray(pic, 0, pic.length);
-                    if (bmp != null) {
-                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                        bmp.compress(Bitmap.CompressFormat.JPEG, 85, bos);
-                        cover = "data:image/jpeg;base64," + Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
-                        bmp.recycle();
-                    }
-                }
-            } catch (Throwable ignored) { }
         } catch (Throwable ignored) {
             // 读不出元数据就退化为文件名，与桌面端的降级行为一致
         } finally {
             try { mmr.release(); } catch (Throwable ignored) { }
         }
 
-        if (cover == null) cover = readSidecarCover(docUri);
-        return buildNode(uriString, fileName, modified, baseName, title, artist, album, durationMs, ext, cover);
+        return buildNode(uriString, fileName, modified, baseName, title, artist, album, durationMs, ext, null);
     }
 
     /** 取 SAF 目录的显示名（用 docId 的路径段，拿不到就退回常见目录名）。 */
