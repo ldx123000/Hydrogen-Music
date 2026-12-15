@@ -12,6 +12,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
+import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -121,6 +122,10 @@ public class MediaNotificationPlugin extends Plugin {
                     else if (ACTION_PAUSE.equals(action)) emit("pause");
                     else if (ACTION_NEXT.equals(action)) emit("next");
                     else if (ACTION_PREV.equals(action)) emit("previous");
+                    else if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(action)) {
+                        // 只通知当前播放器，避免把断连事件留到下次启动时重放。
+                        notifyListeners("audioBecomingNoisy", new JSObject());
+                    }
                 }
             };
             IntentFilter filter = new IntentFilter();
@@ -128,6 +133,7 @@ public class MediaNotificationPlugin extends Plugin {
             filter.addAction(ACTION_PAUSE);
             filter.addAction(ACTION_NEXT);
             filter.addAction(ACTION_PREV);
+            filter.addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
             if (Build.VERSION.SDK_INT >= 33) {
                 context.registerReceiver(actionReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
             } else {

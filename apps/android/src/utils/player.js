@@ -72,6 +72,7 @@ const STREAM_RECOVERY_MAX_ATTEMPTS_PER_SOURCE = 2
 const fadeInDurationByHowl = new WeakMap()
 let disposeGaplessTransitionTicker = null
 let gaplessTransitionInProgress = false
+let fadingOutHowl = null
 let playbackSnapshotPersistTimer = null
 let lastPlaybackSnapshotPersistAt = 0
 let lastPersistedProgressSignature = ''
@@ -208,10 +209,8 @@ function beginPendingPlayback(targetSongId, autoplay = false) {
     }
 }
 
-function isActivePendingPlayback(request) {
-    if (!request) return false
+function isCurrentPlaybackRequest(request) {
     return request.token === playbackLoadToken
-        && pendingPlaybackSongId === request.targetSongId
         && normalizePlayerSongId(songId.value) === request.targetSongId
 }
 
@@ -226,14 +225,15 @@ function requestPendingPlaybackAutoplay() {
     return true
 }
 
-function shouldAutoplayPendingPlayback(request, autoplay) {
-    return autoplay === true || (isActivePendingPlayback(request) && pendingPlaybackAutoplay)
-}
-
 function clearPendingPlayback(request) {
     if (request && request.token !== playbackLoadToken) return
     pendingPlaybackSongId = ''
     pendingPlaybackAutoplay = false
+}
+
+function cancelPendingPlayback() {
+    playbackLoadToken += 1
+    clearPendingPlayback()
 }
 
 function createLyricLoadRequest(targetSongId) {
@@ -1760,7 +1760,7 @@ function handlePlaybackStarted(playback) {
 }
 
 function handlePlaybackPaused(playback) {
-    if (!isCurrentHowl(playback)) return
+    if (!isCurrentHowl(playback) || !playing.value) return
     stopProgressSampling()
     playing.value = false
     syncExternalPlaybackState()
@@ -1785,29 +1785,32 @@ function hydrateGaplessStartedSongAssets(targetSong, targetSongId) {
     })
 }
 
+function finishGaplessFade(playback) {
+    if (!playback || playback !== fadingOutHowl) return
+    fadingOutHowl = null
+    playback.unload()
+}
+
 function fadeOutPreviousHowlForGapless(previousHowl, nextHowl) {
     if (!previousHowl || previousHowl === nextHowl) return
+    finishGaplessFade(fadingOutHowl)
     if (document.hidden) {
         previousHowl.unload?.()
         return
     }
 
+    fadingOutHowl = previousHowl
+    const finish = () => finishGaplessFade(previousHowl)
     try {
         const fromVolume = typeof previousHowl.volume === 'function' ? previousHowl.volume() : volume.value
         previousHowl.fade(fromVolume, 0, GAPLESS_CROSSFADE_MS)
-        previousHowl.once?.('fade', () => {
-            try { previousHowl.unload?.() } catch (_) {}
-        })
+        previousHowl.once?.('fade', finish)
     } catch (_) {
-        try { previousHowl.unload?.() } catch (_) {}
+        finish()
         return
     }
 
-    if (typeof window !== 'undefined') {
-        window.setTimeout(() => {
-            try { previousHowl.unload?.() } catch (_) {}
-        }, GAPLESS_CROSSFADE_MS + 80)
-    }
+    window.setTimeout(finish, GAPLESS_CROSSFADE_MS + 80)
 }
 
 function resetPlaybackStateForGaplessStart() {
@@ -2418,9 +2421,9 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
 
         if (isLocal) {
             const playbackInfo = await resolveSongPlaybackInfo(targetSong)
-            if (songId.value !== targetSongId) return
+            if (!isCurrentPlaybackRequest(playbackRequest)) return
             if (!playbackInfo?.url) return
-            await playPlaybackInfo(playbackInfo, shouldAutoplayPendingPlayback(playbackRequest, autoplay), targetSongId, options)
+            await playPlaybackInfo(playbackInfo, pendingPlaybackAutoplay, targetSongId, options)
             clearPendingPlayback(playbackRequest)
             await hydrateSongAssets(targetSong, targetSongId, { resetLyric: false })
             return
@@ -2429,7 +2432,7 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
             clearCurrentSongLevel(targetSong)
             try {
                 const playbackInfo = await resolveSongPlaybackInfo(targetSong)
-                if (songId.value !== targetSongId) return
+                if (!isCurrentPlaybackRequest(playbackRequest)) return
 
                 if (!playbackInfo?.url) {
                     noticeOpen('当前歌曲无法播放', 2)
@@ -2441,7 +2444,7 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
                     return
                 }
 
-                const hifiStarted = await playPlaybackInfo(playbackInfo, shouldAutoplayPendingPlayback(playbackRequest, autoplay), targetSongId, options)
+                const hifiStarted = await playPlaybackInfo(playbackInfo, pendingPlaybackAutoplay, targetSongId, options)
                 clearPendingPlayback(playbackRequest)
                 if (songId.value !== targetSongId) return
 
@@ -2463,6 +2466,7 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
                     lyricUrl: playbackInfo.lyricUrl,
                 })
             } catch (error) {
+                if (!isCurrentPlaybackRequest(playbackRequest)) return
                 console.error('获取塞壬歌曲播放地址失败:', error)
                 noticeOpen('当前歌曲无法播放', 2)
                 stopProgressSampling()
@@ -2479,7 +2483,7 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
                 quality: quality.value,
                 checkAvailability: true,
             })
-            if (songId.value !== targetSongId) return
+            if (!isCurrentPlaybackRequest(playbackRequest)) return
 
             if (playbackInfo?.unavailable) {
                 handlePlaybackLoadFailure(null, {
@@ -2498,13 +2502,13 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
                 return
             }
 
-            await playPlaybackInfo(playbackInfo, shouldAutoplayPendingPlayback(playbackRequest, autoplay), targetSongId, options)
+            await playPlaybackInfo(playbackInfo, pendingPlaybackAutoplay, targetSongId, options)
             clearPendingPlayback(playbackRequest)
             if (songId.value !== targetSongId) return
             applyPlaybackInfoToCurrentSong(targetSong, playbackInfo)
             void hydrateSongAssets(targetSong, targetSongId, { resetLyric: false })
         } catch (error) {
-            if (songId.value !== targetSongId) return
+            if (!isCurrentPlaybackRequest(playbackRequest)) return
             handlePlaybackLoadFailure(error, {
                 advance: !isTransientPlaybackRequestError(error),
                 song: targetSong,
@@ -2556,11 +2560,25 @@ export function startMusic() {
         checkAndLoadVideoForCurrentSong()
     }
 }
-export function pauseMusic() {
-    stopProgressSampling()
+export function pauseMusic({ immediate = false } = {}) {
     const currentHowl = getCurrentHowl()
-    persistPlaybackSnapshotNow()
-    if (playing.value && currentHowl && (currentHowl.__hmHifiOutputPlayer || document.hidden || volume.value === 0)) {
+    if (immediate) {
+        // 断连时，旧曲淡出、切歌取址和断流重试都不能再把声音送到扬声器。
+        finishGaplessFade(fadingOutHowl)
+        streamRefreshToken += 1
+        if (pendingPlaybackAutoplay) cancelPendingPlayback()
+    }
+
+    stopProgressSampling()
+    if (immediate && currentHowl?.hasPendingPlay?.()) {
+        clearActivePlaybackForSongSwitch()
+    } else if (immediate) {
+        if (!playing.value && !currentHowl?.playing?.() && !currentHowl?.__hmWebAudioPlayer) return
+        playing.value = false
+        currentHowl?.pause()
+        progress.value = getSafeCurrentSeek()
+        syncExternalPlaybackState()
+    } else if (playing.value && currentHowl && (currentHowl.__hmHifiOutputPlayer || document.hidden || volume.value === 0)) {
         currentHowl.pause?.()
         playing.value = false
         syncExternalPlaybackState()
@@ -2575,6 +2593,7 @@ export function pauseMusic() {
         playing.value = false
         syncExternalPlaybackState()
     }
+    persistPlaybackSnapshotNow()
     if (musicVideoDOM.value) {
         pauseMusicVideoDOM()
     }
@@ -3390,8 +3409,7 @@ export function enforceLocalOnlyPlayback() {
 
     if (!currentSongIsLocal) {
         reportCurrentNcmPlaybackEnd('interrupt')
-        const playbackRequest = beginPendingPlayback(null, false)
-        clearPendingPlayback(playbackRequest)
+        cancelPendingPlayback()
         resetFailedPlaybackState()
         clearGaplessPreload()
         unloadMusicVideo()
@@ -3435,8 +3453,7 @@ export function restoreOnlinePlayback() {
     if (!snapshot) return false
 
     reportCurrentNcmPlaybackEnd('interrupt')
-    const clearRequest = beginPendingPlayback(null, false)
-    clearPendingPlayback(clearRequest)
+    cancelPendingPlayback()
     resetFailedPlaybackState()
     clearGaplessPreload()
     unloadMusicVideo()

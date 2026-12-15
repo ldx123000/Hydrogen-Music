@@ -334,6 +334,11 @@ export async function initNativeMediaNotification() {
     // 播放中续推进度：time 变化（拿到真实时长）或 progress 前进都会触发
     watch([progress, time], () => pushProgress())
 
+    // 蓝牙或有线耳机断开时，不能等普通暂停的淡出动画结束再停音。
+    MediaNotification.addListener('audioBecomingNoisy', () => {
+      if (playing.value || songId.value != null) return pauseMusic({ immediate: true })
+    })
+
     // 通知栏上的按钮 → 播放控制
     MediaNotification.addListener('mediaAction', async event => {
       const action = event && event.action
