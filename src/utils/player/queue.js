@@ -28,6 +28,7 @@ export function createShuffledList(songList, {
 
     if (avoidFirstSongId != null && shuffledSongs.length > 1 && String(shuffledSongs[0]?.id ?? '') === String(avoidFirstSongId)) {
         const nextSongIndex = shuffledSongs.findIndex(song => String(song?.id ?? '') !== String(avoidFirstSongId))
+        if (nextSongIndex < 0) return shuffledSongs
         const firstSong = shuffledSongs[0]
         shuffledSongs[0] = shuffledSongs[nextSongIndex]
         shuffledSongs[nextSongIndex] = firstSong

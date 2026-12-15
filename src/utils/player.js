@@ -11,7 +11,7 @@ import { usePlayerStore } from '../store/playerStore'
 import { useLibraryStore } from '../store/libraryStore'
 import { useOtherStore } from '../store/otherStore'
 import { storeToRefs } from 'pinia'
-import { markRaw, toRaw, watch } from "vue";
+import { computed, markRaw, toRaw, watch } from "vue";
 import { getPreferredQuality } from './quality'
 import { resolveMatchedTrackByQualityPreference, resolveTrackByQualityPreference } from './musicUrlResolver'
 import { getSongDisplayName } from './songName'
@@ -22,8 +22,9 @@ import { schedulePlaylistCacheInvalidation } from './cacheInvalidation'
 import { PLAYBACK_TICK_FAST_INTERVAL_MS, subscribePlaybackTick } from './player/playbackTicker'
 import { initPlayerExternalBridge as initExternalBridge } from './player/externalBridge'
 import { loadStoredPlaylist, persistPlaylistBeforeExit, saveStoredPlaybackProgress, saveStoredPlaylist } from './player/playlistPersistence'
-import { createNextShuffledCycle, createShuffledList, haveSameSongIds } from './player/queue'
-import { normalizeQueueSong, normalizeQueueSongs } from './player/queueSong'
+import { createNextShuffledCycle, createShuffledList } from './player/queue'
+import { localMusicHandle, normalizeQueueSong, normalizeQueueSongs } from './player/queueSong'
+import { normalizePlaybackSnapshot, restoreQueue, restoreStoredQueue } from './player/queueRestore'
 import { isTogetherSong } from './listenTogether'
 import { getPrefetchedSongAssets, getSongAssetKey, prefetchSongAssets } from './player/assetPrefetch'
 import { getLyricWithCloudFallback, isCloudDiskSong, markCloudDiskSong } from './player/lyricFallback'
@@ -204,10 +205,9 @@ function beginPendingPlayback(targetSongId, autoplay = false) {
     }
 }
 
-function isActivePendingPlayback(request) {
-    if (!request) return false
+// 连续切换 A → B → A 时，第一次 A 的请求也已失效。
+function isCurrentPlaybackRequest(request) {
     return request.token === playbackLoadToken
-        && pendingPlaybackSongId === request.targetSongId
         && normalizePlayerSongId(songId.value) === request.targetSongId
 }
 
@@ -220,10 +220,6 @@ function requestPendingPlaybackAutoplay() {
     if (!isPendingPlaybackForCurrentSong()) return false
     pendingPlaybackAutoplay = true
     return true
-}
-
-function shouldAutoplayPendingPlayback(request, autoplay) {
-    return autoplay === true || (isActivePendingPlayback(request) && pendingPlaybackAutoplay)
 }
 
 function clearPendingPlayback(request) {
@@ -408,10 +404,7 @@ function getActivePlaybackQueue() {
     }
 }
 
-function getShuffleCycleSignature() {
-    const sourceList = Array.isArray(songList.value) ? songList.value : []
-    return JSON.stringify(sourceList.map(song => normalizePlayerSongId(song?.id)))
-}
+const shuffleCycleSignature = computed(() => JSON.stringify(songList.value?.map(song => normalizePlayerSongId(song?.id)) || []))
 
 function clearPendingShuffledCycle() {
     pendingShuffledCycle = null
@@ -420,7 +413,7 @@ function clearPendingShuffledCycle() {
 
 function getNextShuffledCycle() {
     const sourceList = Array.isArray(songList.value) ? songList.value : []
-    const signature = getShuffleCycleSignature()
+    const signature = shuffleCycleSignature.value
     if (pendingShuffledCycle && pendingShuffledCycleSignature === signature) return pendingShuffledCycle
 
     const nextCycle = createNextShuffledCycle(sourceList, shuffledList.value, {
@@ -673,13 +666,14 @@ async function playPlaybackInfo(playbackInfo, autoplay, targetSongId, options = 
         : null
 
     if (shouldUseHifiOutput(playbackInfo)) {
+        const token = playbackLoadToken
         clearGaplessPreload()
         preparePlaybackSwitch(null, true)
 
         try {
             const source = playbackInfo.localPath
             const nextPlayer = markRaw(await createHifiOutputPlayer(source, buildHifiOutputOptions(playbackInfo, targetSongId)))
-            if (songId.value !== targetSongId) {
+            if (token !== playbackLoadToken || songId.value !== targetSongId) {
                 nextPlayer.unload?.()
                 return true
             }
@@ -693,6 +687,7 @@ async function playPlaybackInfo(playbackInfo, autoplay, targetSongId, options = 
             })
             return true
         } catch (error) {
+            if (token !== playbackLoadToken || songId.value !== targetSongId) return false
             console.warn('HiFi 输出启动失败，回退普通播放:', error)
             notifyHifiFallback(error?.message ? `HiFi 输出不可用，已回退普通播放：${error.message}` : undefined)
         }
@@ -1142,45 +1137,19 @@ export function loadLastSong() {
         return loadStoredPlaylist().then(list => {
             if (list) {
                 const localOnly = userStore.localOnlyMode === true
-                const storedSongList = normalizeQueueSongs(list.songList)
-                const storedOnlinePlaybackSnapshot = normalizeOnlinePlaybackSnapshot(list.onlinePlaybackSnapshot)
-                    || (localOnly && storedSongList.some(song => song.type !== 'local')
-                        ? normalizeOnlinePlaybackSnapshot({
-                            ...list,
-                            shuffleIndex: shuffleIndex.value,
-                            listInfo: listInfo.value ? { ...toRaw(listInfo.value) } : null,
-                        })
-                        : null)
-                const restoredPayload = !localOnly && storedOnlinePlaybackSnapshot
-                    ? storedOnlinePlaybackSnapshot
-                    : list
-                onlinePlaybackSnapshot = localOnly ? storedOnlinePlaybackSnapshot : null
-                const filterLocalSongs = songs => localOnly ? songs.filter(song => song.type === 'local') : songs
-                const restoredSongList = filterLocalSongs(normalizeQueueSongs(restoredPayload.songList))
-                const restoredSelection = resolveRestoredSongSelection(restoredPayload, restoredSongList)
-                const restoredShuffledList = filterLocalSongs(normalizeQueueSongs(restoredPayload.shuffledList))
-                songList.value = restoredSongList.length > 0 ? restoredSongList : null
-                shuffledList.value = playMode.value == 3 && !haveSameSongIds(restoredSongList, restoredShuffledList)
-                    ? createShuffledList(restoredSongList, {
-                        currentSongId: restoredSelection?.song?.id,
-                        currentSong: restoredSelection?.song,
-                    })
-                    : restoredShuffledList
-                if (localOnly) listInfo.value = restoredSongList.length > 0 ? { id: 'local', type: 'localFiles' } : null
-                else if (storedOnlinePlaybackSnapshot) listInfo.value = storedOnlinePlaybackSnapshot.listInfo
-
-                if (restoredSelection) {
-                    currentIndex.value = restoredSelection.index
-                    songId.value = restoredSelection.song?.id ?? null
-                    const storedProgress = normalizePersistedProgress(restoredPayload.progress)
-                    progress.value = storedProgress !== null && shouldApplyRestoredProgress(restoredPayload, restoredSelection) ? storedProgress : 0
-                } else {
-                    currentIndex.value = 0
-                    songId.value = null
-                    progress.value = 0
-                }
-
-                if (storedOnlinePlaybackSnapshot) savePlaylist()
+                const queue = restoreStoredQueue(list, {
+                    localOnly, playMode: playMode.value, currentIndex: currentIndex.value,
+                    shuffleIndex: shuffleIndex.value, listInfo: listInfo.value,
+                })
+                onlinePlaybackSnapshot = localOnly ? queue.online : null
+                songList.value = queue.songList
+                shuffledList.value = queue.shuffledList
+                listInfo.value = queue.listInfo
+                currentIndex.value = queue.currentIndex
+                songId.value = queue.song?.id ?? null
+                progress.value = queue.progress
+                queueChanged = false
+                if (queue.online && (!localOnly || !list.onlinePlaybackSnapshot)) savePlaylist()
             }
             syncWindowsTaskbarPlaybackState()
             if (songList.value) {
@@ -1237,86 +1206,13 @@ function reportCurrentNcmPlaybackEnd(end = 'interrupt', useDurationFallback = fa
     })
 }
 
-function normalizePersistedProgress(value) {
-    const progressValue = Number(value)
-    if (!Number.isFinite(progressValue) || progressValue < 0) return null
-    return progressValue
-}
-
-function normalizeRestoredIndex(value) {
-    const index = Number(value)
-    return Number.isFinite(index) && index >= 0 ? Math.floor(index) : -1
-}
-
-function resolveRestoredSongSelection(restoredPayload, restoredSongs) {
-    const songs = Array.isArray(restoredSongs) ? restoredSongs : []
-    if (songs.length === 0) return null
-
-    const restoredSongId = normalizePlayerSongId(restoredPayload?.songId)
-    if (restoredSongId) {
-        const songIdIndex = songs.findIndex(song => normalizePlayerSongId(song?.id) === restoredSongId)
-        if (songIdIndex >= 0) {
-            return {
-                index: songIdIndex,
-                song: songs[songIdIndex],
-            }
-        }
-    }
-
-    const restoredIndex = normalizeRestoredIndex(restoredPayload?.currentIndex)
-    if (restoredIndex >= 0 && restoredIndex < songs.length) {
-        return {
-            index: restoredIndex,
-            song: songs[restoredIndex],
-        }
-    }
-
-    const currentStoreIndex = normalizeRestoredIndex(currentIndex.value)
-    if (currentStoreIndex >= 0 && currentStoreIndex < songs.length) {
-        return {
-            index: currentStoreIndex,
-            song: songs[currentStoreIndex],
-        }
-    }
-
-    return {
-        index: 0,
-        song: songs[0],
-    }
-}
-
-function shouldApplyRestoredProgress(restoredPayload, restoredSelection) {
-    if (!restoredSelection?.song) return false
-    const restoredSongId = normalizePlayerSongId(restoredPayload?.songId)
-    if (!restoredSongId) return true
-    return normalizePlayerSongId(restoredSelection.song.id) === restoredSongId
-}
-
-function normalizeOnlinePlaybackSnapshot(snapshot) {
-    const normalizedSongList = normalizeQueueSongs(snapshot?.songList)
-    if (normalizedSongList.length === 0) return null
-
-    return {
-        songList: normalizedSongList,
-        shuffledList: normalizeQueueSongs(snapshot?.shuffledList),
-        progress: normalizePersistedProgress(snapshot?.progress) ?? 0,
-        time: normalizePlaybackNumber(snapshot?.time),
-        songId: snapshot?.songId ?? null,
-        currentIndex: Math.max(0, normalizeRestoredIndex(snapshot?.currentIndex)),
-        shuffleIndex: Math.max(0, normalizeRestoredIndex(snapshot?.shuffleIndex)),
-        listInfo: snapshot?.listInfo && typeof snapshot.listInfo === 'object'
-            ? { ...snapshot.listInfo }
-            : null,
-    }
-}
-
 function captureOnlinePlaybackSnapshot(sourceSongs) {
     if (!sourceSongs.some(song => song.type !== 'local')) {
         onlinePlaybackSnapshot = null
         return
     }
 
-    onlinePlaybackSnapshot = normalizeOnlinePlaybackSnapshot({
+    onlinePlaybackSnapshot = normalizePlaybackSnapshot({
         songList: sourceSongs,
         shuffledList: shuffledList.value,
         progress: getSafeCurrentSeek(),
@@ -1365,23 +1261,20 @@ function clearPlaybackSnapshotPersistTimer() {
     playbackSnapshotPersistTimer = null
 }
 
-function persistPlaybackSnapshotNow() {
+// 列表被替换或插入、删除时才需要保存整条队列。暂停和拖动只保存精确进度。
+let queueChanged = false
+watch(() => [songList.value?.length, shuffledList.value?.length], () => {
+    queueChanged = true
+}, { flush: 'sync' })
+
+function persistPlaybackProgressNow(force = false) {
     clearPlaybackSnapshotPersistTimer()
     if (!songList.value) return
-
-    lastPlaybackSnapshotPersistAt = Date.now()
-    const payload = buildPersistedPlaylistPayload()
-    lastPersistedProgressSignature = getProgressPersistSignature(payload)
-    saveStoredPlaylist(payload)
-}
-
-function persistPlaybackProgressNow() {
-    clearPlaybackSnapshotPersistTimer()
-    if (!songList.value) return
+    if (queueChanged) return savePlaylist()
 
     const payload = buildPersistedProgressPayload()
     const signature = getProgressPersistSignature(payload)
-    if (signature && signature === lastPersistedProgressSignature) return
+    if (!force && signature === lastPersistedProgressSignature) return
 
     lastPlaybackSnapshotPersistAt = Date.now()
     lastPersistedProgressSignature = signature
@@ -2019,6 +1912,7 @@ function findSongIndexById(id) {
 
 function getSongByIdOrIndex(id, index = currentIndex.value) {
     const list = Array.isArray(songList.value) ? songList.value : []
+    if (id != null && Number.isInteger(index) && list[index] && String(list[index].id) === String(id)) return list[index]
     const resolvedIndex = findSongIndexById(id)
     if (resolvedIndex >= 0) return list[resolvedIndex]
 
@@ -2027,8 +1921,6 @@ function getSongByIdOrIndex(id, index = currentIndex.value) {
 
 export function setId(id, index) {
     const list = Array.isArray(songList.value) ? songList.value : []
-    const resolvedIndex = findSongIndexById(id)
-
     songId.value = id
 
     if (playMode.value != 3) {
@@ -2037,12 +1929,12 @@ export function setId(id, index) {
             return
         }
 
-        currentIndex.value = resolvedIndex >= 0 ? resolvedIndex : 0
+        currentIndex.value = Math.max(0, findSongIndexById(id))
         return
     }
 
     shuffleIndex.value = index
-
+    const resolvedIndex = findSongIndexById(id)
     if (resolvedIndex >= 0) {
         currentIndex.value = resolvedIndex
         return
@@ -2054,13 +1946,8 @@ export function setId(id, index) {
 }
 
 export function addToList(listType, songlist, listMeta = null, options = {}) {
-    // 移除之前的 fmReset 事件，以保留FM状态
-    // if (listInfo.value && listInfo.value.type === 'personalfm' && listType !== 'personalfm') {
-    //     ...
-    // }
-
-    const normalizedSongList = (options.normalized === true ? songlist : normalizeQueueSongs(songlist))
-        .filter(song => !userStore.localOnlyMode || song.type === 'local')
+    const songs = options.normalized === true ? songlist : normalizeQueueSongs(songlist)
+    const normalizedSongList = userStore.localOnlyMode ? songs.filter(song => song.type === 'local') : songs
     let listId = 'none'
     if (listType === 'rec') {
         listId = 'rec'
@@ -2091,46 +1978,13 @@ export function addToList(listType, songlist, listMeta = null, options = {}) {
         id: listId,
         type: listType
     }
-    songList.value = normalizedSongList.slice(0, normalizedSongList.length + 1)
+    songList.value = normalizedSongList
     clearPendingShuffledCycle()
     syncWindowsTaskbarPlaybackState()
     if (options.persist !== false) savePlaylist()
 }
 
-export function localMusicHandle(list, isToNext) {
-    let addList = []
-    list.forEach(song => {
-        let ar = []
-        if (song.common.artists)
-            song.common.artists.forEach(artist => {
-                ar.push({
-                    id: 'local',
-                    name: artist
-                })
-            })
-        else {
-            ar.push({
-                id: 'local',
-                name: 'NONE'
-            })
-        }
-        addList.push(
-            {
-                id: song.id,
-                ar: ar,
-                url: song.dirPath,
-                name: song.common.title,
-                localName: song.common.localTitle,
-                type: 'local',
-                sampleRate: song.format.sampleRate / 1000,
-                bitsPerSample: song.format.bitsPerSample,
-                bitrate: Math.round(song.format.bitrate / 1000),
-            }
-        )
-    });
-    if (isToNext) return addList[0]
-    return addList
-}
+export { localMusicHandle }
 
 export function addLocalMusicTOList(listType, localMusicList, playId, playIndex) {
     listInfo.value = {
@@ -2395,10 +2249,11 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
 
         if (isLocal) {
             const playbackInfo = await resolveSongPlaybackInfo(targetSong)
-            if (songId.value !== targetSongId) return
+            if (!isCurrentPlaybackRequest(playbackRequest)) return
             if (!playbackInfo?.url) return
-            await playPlaybackInfo(playbackInfo, shouldAutoplayPendingPlayback(playbackRequest, autoplay), targetSongId, options)
+            await playPlaybackInfo(playbackInfo, pendingPlaybackAutoplay, targetSongId, options)
             clearPendingPlayback(playbackRequest)
+            if (!isCurrentPlaybackRequest(playbackRequest)) return
             await hydrateSongAssets(targetSong, targetSongId, { resetLyric: false })
             return
         }
@@ -2406,7 +2261,7 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
             clearCurrentSongLevel(targetSong)
             try {
                 const playbackInfo = await resolveSongPlaybackInfo(targetSong)
-                if (songId.value !== targetSongId) return
+                if (!isCurrentPlaybackRequest(playbackRequest)) return
 
                 if (!playbackInfo?.url) {
                     noticeOpen('当前歌曲无法播放', 2)
@@ -2418,9 +2273,9 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
                     return
                 }
 
-                const hifiStarted = await playPlaybackInfo(playbackInfo, shouldAutoplayPendingPlayback(playbackRequest, autoplay), targetSongId, options)
+                const hifiStarted = await playPlaybackInfo(playbackInfo, pendingPlaybackAutoplay, targetSongId, options)
                 clearPendingPlayback(playbackRequest)
-                if (songId.value !== targetSongId) return
+                if (!isCurrentPlaybackRequest(playbackRequest)) return
 
                 if (hifiStarted) {
                     applyPlaybackInfoToCurrentSong(targetSong, playbackInfo)
@@ -2429,7 +2284,7 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
                     const sirenHowl = getCurrentHowl()
                     if (sirenHowl) {
                         sirenHowl.once('load', () => {
-                            if (songId.value !== targetSongId) return
+                            if (!isCurrentPlaybackRequest(playbackRequest)) return
                             applyPlaybackInfoToCurrentSong(targetSong, playbackInfo)
                         })
                     }
@@ -2440,6 +2295,7 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
                     lyricUrl: playbackInfo.lyricUrl,
                 })
             } catch (error) {
+                if (!isCurrentPlaybackRequest(playbackRequest)) return
                 console.error('获取塞壬歌曲播放地址失败:', error)
                 noticeOpen('当前歌曲无法播放', 2)
                 stopProgressSampling()
@@ -2456,7 +2312,7 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
                 quality: quality.value,
                 checkAvailability: true,
             })
-            if (songId.value !== targetSongId) return
+            if (!isCurrentPlaybackRequest(playbackRequest)) return
 
             if (playbackInfo?.unavailable) {
                 handlePlaybackLoadFailure(null, {
@@ -2475,13 +2331,13 @@ export async function getSongUrl(id, index, autoplay, isLocal, pendingRequest = 
                 return
             }
 
-            await playPlaybackInfo(playbackInfo, shouldAutoplayPendingPlayback(playbackRequest, autoplay), targetSongId, options)
+            await playPlaybackInfo(playbackInfo, pendingPlaybackAutoplay, targetSongId, options)
             clearPendingPlayback(playbackRequest)
-            if (songId.value !== targetSongId) return
+            if (!isCurrentPlaybackRequest(playbackRequest)) return
             applyPlaybackInfoToCurrentSong(targetSong, playbackInfo)
             void hydrateSongAssets(targetSong, targetSongId, { resetLyric: false })
         } catch (error) {
-            if (songId.value !== targetSongId) return
+            if (!isCurrentPlaybackRequest(playbackRequest)) return
             handlePlaybackLoadFailure(error, {
                 advance: !isTransientPlaybackRequestError(error),
                 song: targetSong,
@@ -2536,7 +2392,7 @@ export function startMusic() {
 export function pauseMusic() {
     stopProgressSampling()
     const currentHowl = getCurrentHowl()
-    persistPlaybackSnapshotNow()
+    persistPlaybackProgressNow(true)
     if (playing.value && currentHowl && (currentHowl.__hmHifiOutputPlayer || volume.value === 0)) {
         currentHowl.pause?.()
         playing.value = false
@@ -2627,7 +2483,7 @@ export function changeProgress(toTime) {
             detail: { duration: Math.floor(time.value || 0), toTime: normalizedTime }
         }))
     } catch (_) {}
-    persistPlaybackSnapshotNow()
+    persistPlaybackProgressNow(true)
 }
 //控制拖拽进度条
 export function changeProgressByDragStart() {
@@ -3358,12 +3214,12 @@ export function addToNextLocal(song, autoplay) {
 }
 
 export function enforceLocalOnlyPlayback() {
-    const sourceSongs = normalizeQueueSongs(songList.value)
+    const sourceSongs = songList.value || []
     captureOnlinePlaybackSnapshot(sourceSongs)
     const currentSong = getCurrentSong()
     const currentSongIsLocal = currentSong?.type === 'local'
     const localSongs = sourceSongs.filter(song => song.type === 'local')
-    const localShuffledSongs = normalizeQueueSongs(shuffledList.value).filter(song => song.type === 'local')
+    const localShuffledSongs = (shuffledList.value || []).filter(song => song.type === 'local')
 
     if (!currentSongIsLocal) {
         reportCurrentNcmPlaybackEnd('interrupt')
@@ -3408,7 +3264,7 @@ export function enforceLocalOnlyPlayback() {
 }
 
 export function restoreOnlinePlayback() {
-    const snapshot = normalizeOnlinePlaybackSnapshot(onlinePlaybackSnapshot)
+    const snapshot = onlinePlaybackSnapshot
     if (!snapshot) return false
 
     reportCurrentNcmPlaybackEnd('interrupt')
@@ -3418,20 +3274,13 @@ export function restoreOnlinePlayback() {
     clearGaplessPreload()
     unloadMusicVideo()
 
-    const restoredSelection = resolveRestoredSongSelection(snapshot, snapshot.songList)
-    songList.value = snapshot.songList
-    shuffledList.value = playMode.value == 3 && !haveSameSongIds(snapshot.songList, snapshot.shuffledList)
-        ? createShuffledList(snapshot.songList, {
-            currentSongId: restoredSelection?.song?.id,
-            currentSong: restoredSelection?.song,
-        })
-        : snapshot.shuffledList
+    const queue = restoreQueue(snapshot, { playMode: playMode.value, currentIndex: currentIndex.value })
+    songList.value = queue.songList
+    shuffledList.value = queue.shuffledList
     listInfo.value = snapshot.listInfo
-    currentIndex.value = restoredSelection?.index ?? 0
-    songId.value = restoredSelection?.song?.id ?? null
-    progress.value = restoredSelection && shouldApplyRestoredProgress(snapshot, restoredSelection)
-        ? snapshot.progress
-        : 0
+    currentIndex.value = queue.currentIndex
+    songId.value = queue.song?.id ?? null
+    progress.value = queue.progress
     time.value = snapshot.time
 
     if (playMode.value == 3) {
@@ -3445,12 +3294,12 @@ export function restoreOnlinePlayback() {
     syncWindowsTaskbarPlaybackState()
     savePlaylist()
 
-    const restoredSong = restoredSelection?.song
+    const restoredSong = queue.song
     if (restoredSong) {
         const playbackRequest = beginPendingPlayback(restoredSong.id, false)
         void getSongUrl(
             restoredSong.id,
-            restoredSelection.index,
+            queue.currentIndex,
             false,
             restoredSong.type === 'local',
             playbackRequest,
@@ -3461,7 +3310,11 @@ export function restoreOnlinePlayback() {
     return true
 }
 export function savePlaylist() {
-    saveStoredPlaylist(buildPersistedPlaylistPayload())
+    const payload = buildPersistedPlaylistPayload()
+    if (saveStoredPlaylist(payload)) {
+        queueChanged = false
+        lastPersistedProgressSignature = getProgressPersistSignature(payload)
+    }
 }
 export function songTime(dt) {
     return formatSongTime(dt)

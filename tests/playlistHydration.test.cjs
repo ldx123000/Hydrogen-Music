@@ -1,0 +1,92 @@
+const assert = require('node:assert/strict')
+const { test } = require('node:test')
+
+test('桌面歌单分页和搜索缓存', async t => {
+  const { createServer } = await import('vite')
+  const server = await createServer({
+    configFile: false, optimizeDeps: { noDiscovery: true },
+    server: { middlewareMode: true, watch: null, hmr: false, ws: false },
+  })
+  let reads = 0
+  globalThis.localStorage = {
+    getItem(key) { if (key === 'cookie:MUSIC_U') reads++; return null },
+    setItem() {},
+  }
+  const pages = []
+  const ids = Array.from({ length: 508 }, (_, i) => i + 1)
+  ids[333] = 1
+  globalThis.windowApi = {
+    requestNcmApi({ url, params }) {
+      const pathname = new URL(url).pathname
+      if (pathname === '/playlist/detail/dynamic') return { status: 200, data: { subscribed: true } }
+      if (pathname === '/playlist/detail') {
+        const tracks = [1, 2, 4, 303].map(id => ({ id, name: '原曲' + id }))
+        const playlist = { id: params.id, trackIds: ids.map(id => ({ id })), tracks }
+        return { status: 200, data: { playlist } }
+      }
+      assert.equal(pathname, '/song/detail')
+      const requested = params.ids.split(',').map(Number)
+      return new Promise(resolve => pages.push({
+        requested,
+        finish() {
+          const songs = [...requested].reverse().map(id => ({ id, name: '分页' + id }))
+          const privileges = requested.map(id => ({ id, fee: id === 3 ? 4 : 0 }))
+          resolve({ status: 200, data: { songs, privileges } })
+        },
+      }))
+    },
+  }
+  t.after(() => {
+    delete globalThis.windowApi
+    delete globalThis.localStorage
+    return server.close()
+  })
+  const { default: pinia } = await server.ssrLoadModule('/src/store/pinia.js')
+  const { mapSongsPlayableStatus } = await server.ssrLoadModule('/src/utils/songStatus.js')
+  const { useLibraryStore } = await server.ssrLoadModule('/src/store/libraryStore.js')
+  const store = useLibraryStore(pinia)
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+
+  await t.test('批量判断权限时每批只读取一次登录状态', () => {
+    reads = 0
+    const songs = mapSongsPlayableStatus(Array.from({ length: 1000 }, (_, id) => ({ id, fee: 1 })))
+    assert.ok(songs.every(song => !song.playable && song.vipOnly))
+    assert.equal(reads, 1)
+  })
+
+  await t.test('按原始顺序合并乱序返回的页面，跳过已知曲目并保留重复位置和权限', async () => {
+    await store.updateLibraryDetail(8, 'playlist', { deferRemaining: true })
+    await flush()
+    assert.deepEqual(store.librarySongs.map(song => song.id), [1, 2])
+    assert.equal(pages.length, 4)
+    for (const page of [...pages].reverse()) page.finish()
+    await flush()
+    assert.equal(pages.length, 6)
+    for (const page of pages.slice(4)) page.finish()
+    assert.ok(await store.waitForPlaylistHydration(8))
+    assert.deepEqual(store.librarySongs.map(song => song.id), ids)
+    assert.equal(store.librarySongs[2].reason, '付费专辑')
+    assert.equal(store.librarySongs[3].name, '原曲4')
+    assert.equal(store.librarySongs[302].name, '原曲303')
+    assert.ok(!pages.flatMap(page => page.requested).some(id => [1, 2, 4, 303].includes(id)))
+    const cached = store.detailCache['playlist:8']
+    assert.equal(cached.searchIndexById, store.searchIndexById)
+    store.resetSearchIndex()
+    assert.ok(store.restoreLibraryDetailFromCache(8, 'playlist'))
+    assert.ok(store.getSongSearchText(store.librarySongs[2]).includes('分页3'))
+    assert.equal(pages.length, 6)
+  })
+
+  await t.test('离开歌单后不再请求新页，迟到的结果不覆盖当前内容', async () => {
+    pages.length = 0
+    await store.updateLibraryDetail(9, 'playlist', { deferRemaining: true })
+    await flush()
+    const pending = store.playlistHydrationPromise
+    store.cancelLibraryDetailLoad()
+    store.librarySongs = [{ id: 1001 }]
+    for (const page of pages) page.finish()
+    await pending
+    assert.equal(pages.length, 4)
+    assert.deepEqual(store.librarySongs, [{ id: 1001 }])
+  })
+})

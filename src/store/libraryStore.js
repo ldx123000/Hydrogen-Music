@@ -23,12 +23,6 @@ const createSearchIndexState = () => ({
     albums: {},
     mvs: {},
 })
-const cloneSearchIndexState = index => ({
-    songs: { ...(index?.songs || {}) },
-    albums: { ...(index?.albums || {}) },
-    mvs: { ...(index?.mvs || {}) },
-})
-
 const getSearchEntryKey = (entry, fallbackKey = '0') => String(entry?.id ?? fallbackKey)
 const isBlankValue = value => value == null || value === ''
 const normalizeOptionalId = id => isBlankValue(id) ? '' : String(id)
@@ -60,22 +54,24 @@ const hasNeedTimestampUrl = (needTimestamp, url) => {
 const createLibraryDetailToken = key => `${key}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
 
-function orderPlaylistSongs(trackIds, songs, privileges = []) {
-    const privilegesById = new Map(privileges.map(privilege => [String(privilege.id), privilege]))
-    const playableSongs = mapSongsPlayableStatus(songs, songs.map(song => privilegesById.get(String(song.id))))
-    const songsById = new Map(playableSongs.map(song => [String(song.id), song]))
-    return trackIds.map(track => songsById.get(String(track.id)))
+function indexPlaylistSongs(songs, privileges = []) {
+    const privilegesById = new Map(privileges.map(item => [String(item.id), item]))
+    const playable = mapSongsPlayableStatus(songs, songs.map(song => privilegesById.get(String(song.id))))
+    return new Map(playable.map(song => [String(song.id), song]))
 }
 
-async function loadPlaylistSongs(trackIds, options, knownSongs = new Map()) {
-    const missingIds = trackIds.filter(track => !knownSongs.has(String(track.id)))
-    let fetchedSongs = []
-    if (missingIds.length > 0) {
-        const result = await getSongDetail(missingIds.map(track => track.id), options)
-        fetchedSongs = orderPlaylistSongs(missingIds, result.songs, result.privileges).filter(Boolean)
+async function loadPlaylistSongs(trackIds, options, knownSongs) {
+    const missingIds = []
+    for (const { id } of trackIds) {
+        if (!knownSongs.has(String(id))) missingIds.push(id)
     }
-    const songsById = new Map([...knownSongs, ...fetchedSongs.map(song => [String(song.id), song])])
-    return trackIds.map(track => songsById.get(String(track.id))).filter(Boolean)
+    // 只为本页缺少的歌曲建索引，所有分页共享只读的已知歌曲表。
+    let fetched
+    if (missingIds.length) {
+        const result = await getSongDetail(missingIds, options)
+        fetched = indexPlaylistSongs(result.songs, result.privileges)
+    }
+    return trackIds.map(({ id }) => knownSongs.get(String(id)) || fetched?.get(String(id))).filter(Boolean)
 }
 
 export const useLibraryStore = defineStore('libraryStore', {
@@ -347,7 +343,8 @@ export const useLibraryStore = defineStore('libraryStore', {
                 artistPageType: this.artistPageType,
                 playlistDynamicStatus: this.playlistDynamicStatus,
                 playlistHydration: { ...(this.playlistHydration || createPlaylistHydrationState()) },
-                searchIndexById: cloneSearchIndexState(this.searchIndexById),
+                // 索引更新时整段替换，缓存可以直接保留当前版本。
+                searchIndexById: this.searchIndexById,
                 updatedAt: Date.now(),
             }
             this.trimDetailCache()
@@ -363,7 +360,7 @@ export const useLibraryStore = defineStore('libraryStore', {
             this.libraryAlbum = cached.libraryAlbum
             this.libraryMV = cached.libraryMV
             this.artistPageType = Number.isInteger(cached.artistPageType) ? cached.artistPageType : 0
-            this.searchIndexById = cloneSearchIndexState(cached.searchIndexById)
+            this.searchIndexById = cached.searchIndexById
             this.libraryDetailStatus = 'ready'
 
             if (routerName == 'playlist') {
@@ -398,27 +395,24 @@ export const useLibraryStore = defineStore('libraryStore', {
         },
         async hydratePlaylistRemaining(id, trackIds, token, initialOffset, options = {}) {
             const knownSongs = new Map((this.libraryInfo.tracks ?? []).map(song => [String(song.id), song]))
-            const offsets = []
-            for (let offset = initialOffset; offset < trackIds.length; offset += PLAYLIST_PAGE_SIZE) {
-                offsets.push(offset)
-            }
+            const pageCount = Math.ceil((trackIds.length - initialOffset) / PLAYLIST_PAGE_SIZE)
             const pages = []
-            let failed = false
+            let cursor = 0
             const worker = async () => {
-                while (offsets.length > 0) {
-                    if (failed || this.libraryDetailToken != token) return
-                    const offset = offsets.shift()
-                    const songs = await loadPlaylistSongs(trackIds.slice(offset, offset + PLAYLIST_PAGE_SIZE), options, knownSongs).catch(error => {
-                        failed = true
+                while (cursor < pageCount && this.libraryDetailToken === token) {
+                    const page = cursor++
+                    const start = initialOffset + page * PLAYLIST_PAGE_SIZE
+                    const ids = trackIds.slice(start, start + PLAYLIST_PAGE_SIZE)
+                    try {
+                        pages[page] = await loadPlaylistSongs(ids, options, knownSongs)
+                    } catch (error) {
+                        cursor = pageCount
                         throw error
-                    })
-                    if (this.libraryDetailToken != token) return
-                    pages.push({ offset, songs })
+                    }
                 }
             }
-            await Promise.all(Array.from({ length: Math.min(PLAYLIST_HYDRATION_CONCURRENCY, offsets.length) }, () => worker()))
-            pages.sort((a, b) => a.offset - b.offset)
-            return pages.flatMap(page => page.songs)
+            await Promise.all(Array.from({ length: Math.min(PLAYLIST_HYDRATION_CONCURRENCY, pageCount) }, worker))
+            return this.libraryDetailToken === token ? pages.flat() : []
         },
         startPlaylistHydrationTask(playlistId, trackIds, token, initialOffset, options = {}) {
             const hydrationTask = this.hydratePlaylistRemaining(playlistId, trackIds, token, initialOffset, options)
@@ -527,13 +521,16 @@ export const useLibraryStore = defineStore('libraryStore', {
             this.playlistHydration.total = trackIds.length
 
             // 详情中的 tracks 可能已包含部分或全部歌曲，直接展示连续的已知前缀。
-            const providedSongs = orderPlaylistSongs(trackIds, playlist.tracks ?? [], result.privileges)
-            const firstMissing = providedSongs.findIndex(song => !song)
-            let nextOffset = firstMissing == -1 ? trackIds.length : firstMissing
-            let songs = providedSongs.slice(0, nextOffset)
-            if (songs.length == 0 && trackIds.length > 0) {
+            const knownSongs = indexPlaylistSongs(playlist.tracks ?? [], result.privileges)
+            let songs = []
+            for (const track of trackIds) {
+                const song = knownSongs.get(String(track.id))
+                if (!song) break
+                songs.push(song)
+            }
+            let nextOffset = songs.length
+            if (!nextOffset && trackIds.length) {
                 const firstIds = trackIds.slice(0, PLAYLIST_PAGE_SIZE)
-                const knownSongs = new Map(providedSongs.filter(Boolean).map(song => [String(song.id), song]))
                 songs = await loadPlaylistSongs(firstIds, options, knownSongs)
                 if (this.libraryDetailToken != token) return
                 nextOffset = firstIds.length

@@ -1,5 +1,5 @@
 <script setup>
-import { onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useListenTogetherStore } from '../store/listenTogetherStore'
 import { usePlayerStore } from '../store/playerStore'
 import { useUserStore } from '../store/userStore'
@@ -53,6 +53,8 @@ const onEnded = event => {
 watch(() => together.state.roomId, roomId => {
     player.togetherRoomActive = !!roomId
     clearTimeout(pollTimer)
+    clearTimeout(updateTimer)
+    pendingSeek = false
     const generation = ++pollGeneration
     if (roomId) pollTimer = setTimeout(() => poll(generation), together.state.pollDelay)
 })
@@ -61,9 +63,17 @@ watch(() => player.playlistWidgetShow, shown => {
     if (shown) together.show = false
 })
 
-watch(() => [player.songId, player.playing, player.currentMusic, player.playMode,
-    player.songList?.map(song => song.id).join(','), player.shuffledList?.map(song => song.id).join(',')],
-() => scheduleUpdate(), { flush: 'post' })
+// 未加入房间时不订阅队列。暂停、恢复和切歌也无需重新枚举歌曲 ID。
+const queueIds = computed(() => [
+    player.songList?.map(song => song.id),
+    player.shuffledList?.map(song => song.id),
+])
+watch(() => together.state.roomId
+    ? [together.state.roomId, player.songId, player.playing, player.currentMusic, player.playMode, queueIds.value]
+    : null,
+(next, previous) => {
+    if (next && next[0] === previous?.[0]) scheduleUpdate()
+}, { flush: 'post' })
 
 watch(() => [user.user?.userId, user.localOnlyMode], ([userId, localOnly]) => {
     clearTimeout(updateTimer)

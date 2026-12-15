@@ -108,13 +108,20 @@ class WebAudioBufferPlayer {
 
     async play() {
         if (this._state === 'unloaded') return
-        if (this._context.state === 'suspended') await this._context.resume()
+        if (this._context.state === 'suspended') {
+            const token = this._sourceToken
+            await this._context.resume()
+            if (token !== this._sourceToken || this._state === 'unloaded') return
+        }
         if (this._playing) return
         this._startSourceAt(this._context.currentTime, this._offset)
     }
 
     pause() {
-        if (!this._playing) return
+        if (!this._playing) {
+            this._sourceToken += 1
+            return
+        }
         this._offset = this._getCurrentOffset()
         this._stopSource()
         this._playing = false

@@ -3,13 +3,9 @@ import { useUserStore } from "../store/userStore"
 import { isLogin } from "./authority"
 
 const userStore = useUserStore(pinia)
-function checkSongPlayable(song, _privilege) {
-  let privilege = _privilege;
-  if (privilege === undefined) {
-    privilege = song?.privilege
-  }
+function checkSongPlayable(song, loggedIn, privilege = song?.privilege) {
 
-  let status = {
+  const status = {
     playable: true,
     reason: ''
   }
@@ -20,13 +16,9 @@ function checkSongPlayable(song, _privilege) {
     status.vipOnly = true
 
     // 修正VIP判断条件：vipType不等于0就是VIP
-    if (!(isLogin() && userStore.vipType !== 0)) {
+    if (!(loggedIn() && userStore.vipType !== 0)) {
       status.playable = false
       status.reason = '仅限 VIP 会员'
-    }
-    // 如果是VIP用户，确保VIP歌曲可以播放
-    else {
-      status.playable = true
     }
   } else if (song.fee === 4 || privilege?.fee === 4) {
     status.playable = false
@@ -34,7 +26,7 @@ function checkSongPlayable(song, _privilege) {
   } else if (song.noCopyrightRcmd !== null && song.noCopyrightRcmd !== undefined) {
     status.playable = false
     status.reason = '无版权'
-  } else if (privilege?.st < 0 && isLogin()) {
+  } else if (privilege?.st < 0 && loggedIn()) {
     status.playable = false
     status.reason = '已下架'
   }
@@ -45,15 +37,8 @@ function checkSongPlayable(song, _privilege) {
 export function mapSongsPlayableStatus(songs, privilegeList = []) {
   if (songs?.length === undefined) return
 
-  if (privilegeList.length === 0) {
-    return songs.map(song => {
-      Object.assign(song, { ...checkSongPlayable(song) })
-      return song
-    })
-  }
-
-  return songs.map((song, i) => {
-    Object.assign(song, { ...checkSongPlayable(song, privilegeList[i]) })
-    return song
-  })
+  // 同一批歌曲在一次同步调用中完成判断，避免每首歌都读取登录存储。
+  let loginState
+  const loggedIn = () => loginState ??= isLogin()
+  return songs.map((song, i) => Object.assign(song, checkSongPlayable(song, loggedIn, privilegeList[i])))
 }

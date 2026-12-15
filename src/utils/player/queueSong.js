@@ -178,3 +178,18 @@ export function normalizeQueueSong(song) {
 export function normalizeQueueSongs(songs) {
     return Array.isArray(songs) ? songs.map(normalizeQueueSong).filter(Boolean) : []
 }
+
+export function localMusicHandle(list, isToNext) {
+    const songs = list.map(({ id, dirPath, common, format }) => ({
+        id,
+        ar: (common.artists || ['NONE']).map(name => ({ id: 'local', name })),
+        url: dirPath,
+        name: common.title,
+        localName: common.localTitle,
+        type: 'local',
+        sampleRate: format.sampleRate / 1000,
+        bitsPerSample: format.bitsPerSample,
+        bitrate: Math.round(format.bitrate / 1000),
+    }))
+    return isToNext ? songs[0] : songs
+}

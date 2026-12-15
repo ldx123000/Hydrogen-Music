@@ -1,9 +1,9 @@
 export async function loadStoredPlaylist() {
     try {
         const playlist = await windowApi.getLastPlaylist()
-        if (!playlist || typeof playlist !== 'object') return null
-        return playlist
-    } catch (_) {
+        return playlist && typeof playlist === 'object' ? playlist : null
+    } catch (error) {
+        console.warn('读取上次播放队列失败:', error)
         return null
     }
 }
@@ -11,17 +11,22 @@ export async function loadStoredPlaylist() {
 export function saveStoredPlaylist(playlist) {
     try {
         windowApi.saveLastPlaylist(JSON.stringify(playlist))
-    } catch (_) {}
+        return true
+    } catch (error) {
+        console.warn('保存播放队列失败:', error)
+        return false
+    }
 }
 
 export function saveStoredPlaybackProgress(progressState) {
     try {
-        windowApi.saveLastPlaybackProgress?.(progressState)
-    } catch (_) {}
+        windowApi.saveLastPlaybackProgress(progressState)
+    } catch (error) {
+        // 存储空间耗尽时仍需完成暂停，尤其是 Android 耳机断连。
+        console.warn('保存播放进度失败:', error)
+    }
 }
 
 export function persistPlaylistBeforeExit(playlist) {
-    try {
-        windowApi.exitApp(JSON.stringify(playlist))
-    } catch (_) {}
+    windowApi.exitApp(JSON.stringify(playlist))
 }
