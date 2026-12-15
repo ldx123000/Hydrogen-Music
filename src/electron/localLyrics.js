@@ -2,6 +2,7 @@ const fs = require('fs')
 const path = require('path')
 const iconv = require('iconv-lite')
 const { parseFile } = require('music-metadata')
+const { decodeAsfLyrics } = require('./asfLyrics')
 const { readMp4Lyrics } = require('./mp4Lyrics')
 
 const regTimeTag = /\[\d{1,3}\s*[:：\.\uFF0E\u3002,，;；\/\-_\s]\s*\d{1,2}(?:\s*[:：\.\uFF0E\u3002,，;；\/\-_\s]\s*\d{1,3})?\]/m
@@ -350,9 +351,11 @@ async function collectEmbeddedLyricCandidates(filePath, options = {}) {
         for (const tag of entries) {
             const tagId = String(tag && tag.id || '').toLowerCase()
             if (!shouldReadLyricTag(tagId)) continue
-            // Binary ASF synchronized lyrics interleave UTF-16 strings with timestamps.
-            if (tagId === 'wm/lyrics_synchronised' && tag.value instanceof Uint8Array) continue
-            pushCandidate(tag && tag.value, tagId)
+            if (/^wm\/lyrics_synchroni[sz]ed$/.test(tagId) && tag.value instanceof Uint8Array) {
+                pushCandidate(decodeAsfLyrics(tag.value, metadata.format), tagId)
+            } else {
+                pushCandidate(tag.value, tagId)
+            }
         }
     }
 

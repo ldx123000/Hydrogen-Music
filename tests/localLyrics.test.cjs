@@ -13,7 +13,7 @@ test('embedded lyrics stored as binary tag values are read from a Uint8Array', a
   assert.deepEqual(candidates.map(candidate => candidate.text), [lyrics])
 })
 
-test('ASF synchronized lyrics accept plain text but skip binary timestamps', async () => {
+test('ASF accepts text and binary lyrics with an empty description before the length', async () => {
   const id = 'WM/Lyrics_Synchronised'
   const binary = Uint8Array.of(2, 1, 0, 0, 8, 0, 0, 0, 65, 0, 0, 0, 100, 0, 0, 0)
   const lyrics = '[00:00.10]歌词'
@@ -21,7 +21,7 @@ test('ASF synchronized lyrics accept plain text but skip binary timestamps', asy
   const candidates = await collectEmbeddedLyricCandidates('song.wma', {
     parseMetadata: async () => ({ native: { asf } }),
   })
-  assert.deepEqual(candidates.map(candidate => candidate.text), [lyrics])
+  assert.deepEqual(candidates.map(candidate => candidate.text), ['[00:00.100]A', lyrics])
 })
 
 function atom(type, ...parts) {
