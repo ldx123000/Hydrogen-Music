@@ -1,34 +1,18 @@
-import { watch } from 'vue';
+import { effectScope, onScopeDispose, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import pinia from '../store/pinia';
 import { usePlayerStore } from '../store/playerStore';
 import { buildCoverBackdropCandidates } from './coverBackdrop';
 import { getSongDisplayName } from './songName';
-import { PLAYBACK_TICK_FAST_INTERVAL_MS, subscribePlaybackTick } from './player/playbackTicker';
+import { getSongDurationSeconds, normalizePlaybackDuration } from './player/activationProgress.mjs';
 import { getIndexedSong } from './songList';
 
-let stopLyricProgressTicker = null;
-let songChangeTimer = null;
-let progressTimer = null;
+let bridge = null;
+let windowRevision = 0;
 let seekSerial = 0;
 let songSerial = 0;
 let syncSequence = 0;
 let songSyncKey = '';
-let progressDragActive = false;
-let bridgeInitialized = false;
-
-const lastPayloadByType = new Map();
-const DESKTOP_LYRIC_READY_PUSH_DELAY_MS = 200;
-
-let unwatchPlaying = null;
-let unwatchIsDesktopLyricOpen = null;
-let unwatchSongSnapshot = null;
-let unwatchProgress = null;
-let unwatchCurrentLyricIndex = null;
-let removeLyricDataRequestListener = null;
-let removeDesktopLyricClosedListener = null;
-let removePlaybackSeekedListener = null;
-let removeSeekDragStartListener = null;
 
 const playerStore = usePlayerStore(pinia);
 const {
@@ -47,17 +31,8 @@ const {
     videoIsPlaying,
 } = storeToRefs(playerStore);
 
-function normalizeDurationSeconds(value) {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed <= 0) return 0;
-    return parsed > 1000 ? parsed / 1000 : parsed;
-}
-
 function getCurrentDurationSeconds(song = getIndexedSong(songList.value, currentIndex.value)) {
-    const playerDuration = normalizeDurationSeconds(time.value);
-    if (playerDuration > 0) return playerDuration;
-
-    return normalizeDurationSeconds(song?.dt || song?.duration);
+    return normalizePlaybackDuration(time.value) || getSongDurationSeconds(song);
 }
 
 function buildCoverBackdropPayload(song) {
@@ -72,61 +47,8 @@ function buildCoverBackdropPayload(song) {
     };
 }
 
-function clearSongChangeTimer() {
-    if (!songChangeTimer) return;
-
-    clearTimeout(songChangeTimer);
-    songChangeTimer = null;
-}
-
-function clearProgressTimer() {
-    if (!progressTimer) return;
-
-    clearTimeout(progressTimer);
-    progressTimer = null;
-}
-
-function stopDesktopLyricSync() {
-    if (!stopLyricProgressTicker) return;
-    stopLyricProgressTicker();
-    stopLyricProgressTicker = null;
-}
-
-function startDesktopLyricSync() {
-    stopDesktopLyricSync();
-    if (!isDesktopLyricOpen.value || !playing.value) return;
-
-    stopLyricProgressTicker = subscribePlaybackTick(() => {
-        sendLyricProgress();
-    }, {
-        id: 'desktop-lyric-progress',
-        interval: PLAYBACK_TICK_FAST_INTERVAL_MS,
-        immediate: true,
-    });
-}
-
-function serializePayload(payload) {
-    try {
-        return JSON.stringify(payload);
-    } catch (_) {
-        return '';
-    }
-}
-
-function pushPayload(payload, { force = false } = {}) {
-    if (!window.electronAPI || !payload || !payload.type) return;
-
-    const serialized = serializePayload(payload);
-    const lastSnapshot = lastPayloadByType.get(payload.type) || null;
-
-    if (!force && serialized && serialized === lastSnapshot) return;
-
-    lastPayloadByType.set(payload.type, serialized);
-
-    const synchronizedPayload = payload.type === 'settings-change'
-        ? payload
-        : { ...payload, syncSequence: ++syncSequence };
-    window.electronAPI.updateLyricData(synchronizedPayload);
+function pushPayload(payload) {
+    window.electronAPI.updateLyricData({ ...payload, syncSequence: ++syncSequence });
 }
 
 function getSongSyncIdentity() {
@@ -179,250 +101,102 @@ function buildSongChangePayload() {
     };
 }
 
-function buildPlayStatePayload() {
-    return {
-        type: 'play-state',
-        ...getSongSyncIdentity(),
-        playing: !!playing.value,
+// song-change 已包含播放状态和位置，打开窗口或渲染进程请求数据时只需发一次。
+function syncOpenWindow() {
+    let dragging = false;
+    let lastPosition = null;
+    function sendSong() {
+        const payload = buildSongChangePayload();
+        pushPayload(payload);
+        lastPosition = {
+            songSerial: payload.songSerial,
+            currentIndex: payload.currentLyricIndex,
+            progress: payload.progress,
+            duration: payload.duration,
+        };
+    }
+
+    function sendProgress(seek = false) {
+        if (dragging) return;
+        const identity = getSongSyncIdentity();
+        const position = Number(progress.value || 0);
+        const index = Number.isInteger(currentLyricIndex.value) ? currentLyricIndex.value : -1;
+        const duration = getCurrentDurationSeconds();
+        if (!seek && lastPosition?.songSerial === identity.songSerial &&
+            lastPosition.currentIndex === index && lastPosition.duration === duration &&
+            lastPosition.progress === position) return;
+        lastPosition = { ...identity, currentIndex: index, progress: position, duration };
+        pushPayload({
+            type: 'lyric-progress',
+            ...lastPosition,
+            currentTime: position,
+            ...(seek ? { syncReason: 'seek', seekSerial: ++seekSerial } : {}),
+        });
+    }
+
+    const onDrag = () => { dragging = true; };
+    const onSeek = () => {
+        dragging = false;
+        sendProgress(true);
     };
+    window.addEventListener('playback:seek-drag-start', onDrag);
+    window.addEventListener('mediaSession:seeked', onSeek);
+    const removeRequestListener = window.electronAPI.getCurrentLyricData(sendSong);
+    onScopeDispose(() => {
+        removeRequestListener?.();
+        window.removeEventListener('playback:seek-drag-start', onDrag);
+        window.removeEventListener('mediaSession:seeked', onSeek);
+    });
+
+    watch([songId, currentIndex, lyricsObjArr, showSongTranslation, coverBlur, localBase64Img, videoIsPlaying],
+        sendSong, { immediate: true, flush: 'post' });
+    watch(playing, () => {
+        pushPayload({ type: 'play-state', ...getSongSyncIdentity(), playing: playing.value });
+        sendProgress();
+    }, { flush: 'post' });
+    // 进度和歌词索引由同一播放时钟驱动。等这一轮状态更新结束后再发，避免错开一拍。
+    watch([progress, currentLyricIndex, time], () => sendProgress(), { flush: 'post' });
 }
 
-function buildLyricProgressPayload(options = {}) {
-    const currentProgress = Number(progress.value || 0);
-    const duration = getCurrentDurationSeconds();
-
-    const payload = {
-        type: 'lyric-progress',
-        ...getSongSyncIdentity(),
-        currentIndex: Number.isInteger(currentLyricIndex.value) ? currentLyricIndex.value : -1,
-        progress: currentProgress,
-        currentTime: currentProgress,
-        duration,
-    };
-
-    if (options.syncReason) payload.syncReason = options.syncReason;
-    if (Number.isInteger(options.seekSerial)) payload.seekSerial = options.seekSerial;
-
-    return payload;
+export async function toggleDesktopLyric() {
+    const api = window.electronAPI;
+    if (!api) return;
+    const revision = ++windowRevision;
+    const open = !isDesktopLyricOpen.value;
+    try {
+        const result = await (open ? api.createLyricWindow() : api.closeLyricWindow());
+        if (revision === windowRevision && result?.success) isDesktopLyricOpen.value = open;
+    } catch (error) {
+        console.warn('切换桌面歌词窗口失败:', error);
+    }
 }
 
-function sendCurrentLyricData(options = {}) {
-    if (!isDesktopLyricOpen.value || !window.electronAPI) return;
-    pushPayload(buildSongChangePayload(), options);
-}
+export function initDesktopLyric() {
+    const api = window.electronAPI;
+    if (bridge || !api) return;
+    bridge = effectScope();
+    const revision = ++windowRevision;
+    api.isLyricWindowVisible().then(visible => {
+        if (revision === windowRevision) isDesktopLyricOpen.value = visible;
+    }).catch(error => console.warn('读取桌面歌词窗口状态失败:', error));
 
-function sendPlayState(options = {}) {
-    if (!isDesktopLyricOpen.value || !window.electronAPI) return;
-    pushPayload(buildPlayStatePayload(), options);
-}
-
-function sendLyricProgress(options = {}) {
-    if (!isDesktopLyricOpen.value || !window.electronAPI) return;
-    if (progressDragActive && options.syncReason !== 'seek') return;
-    pushPayload(buildLyricProgressPayload(options), options);
-}
-
-function sendSeekProgress() {
-    progressDragActive = false;
-    seekSerial += 1;
-    sendLyricProgress({
-        force: true,
-        syncReason: 'seek',
-        seekSerial,
+    bridge.run(() => {
+        const removeClosedListener = api.onDesktopLyricClosed(() => {
+            windowRevision++;
+            isDesktopLyricOpen.value = false;
+        });
+        onScopeDispose(() => removeClosedListener?.());
+        watch(isDesktopLyricOpen, (open, _, onCleanup) => {
+            if (!open) return;
+            const scope = effectScope();
+            scope.run(syncOpenWindow);
+            onCleanup(() => scope.stop());
+        }, { immediate: true });
     });
 }
 
-function scheduleSongChangePush(delayMs = 0, options = {}) {
-    if (!isDesktopLyricOpen.value) return;
-
-    clearSongChangeTimer();
-    songChangeTimer = setTimeout(() => {
-        songChangeTimer = null;
-        sendCurrentLyricData(options);
-    }, delayMs);
+export function destroyDesktopLyric() {
+    windowRevision++;
+    bridge?.stop();
+    bridge = null;
 }
-
-function scheduleProgressPush(delayMs = 0, options = {}) {
-    if (!isDesktopLyricOpen.value) return;
-
-    clearProgressTimer();
-    progressTimer = setTimeout(() => {
-        progressTimer = null;
-        sendLyricProgress(options);
-    }, delayMs);
-}
-
-export const toggleDesktopLyric = async () => {
-    if (!window.electronAPI) return;
-
-    try {
-        if (isDesktopLyricOpen.value) {
-            const result = await window.electronAPI.closeLyricWindow();
-            if (result?.success) {
-                playerStore.isDesktopLyricOpen = false;
-            }
-            return;
-        }
-
-        const result = await window.electronAPI.createLyricWindow();
-        if (result?.success) {
-            playerStore.isDesktopLyricOpen = true;
-            setTimeout(() => {
-                sendCurrentLyricData({ force: true });
-                sendPlayState({ force: true });
-                sendLyricProgress({ force: true });
-            }, DESKTOP_LYRIC_READY_PUSH_DELAY_MS);
-        }
-    } catch (_) {
-        // ignore window bridge errors
-    }
-};
-
-export const initDesktopLyric = () => {
-    if (bridgeInitialized) return;
-    bridgeInitialized = true;
-
-    if (window.electronAPI) {
-        window.electronAPI.isLyricWindowVisible().then(isVisible => {
-            playerStore.isDesktopLyricOpen = isVisible;
-        });
-
-        removeLyricDataRequestListener = window.electronAPI.getCurrentLyricData(() => {
-            sendCurrentLyricData({ force: true });
-            sendPlayState({ force: true });
-            sendLyricProgress({ force: true });
-        });
-
-        removeDesktopLyricClosedListener = window.electronAPI.onDesktopLyricClosed(() => {
-            playerStore.isDesktopLyricOpen = false;
-        });
-    }
-
-    if (typeof window !== 'undefined') {
-        const handlePlaybackSeeked = () => {
-            sendSeekProgress();
-        };
-        const handleSeekDragStart = () => {
-            progressDragActive = true;
-            clearProgressTimer();
-        };
-
-        window.addEventListener('mediaSession:seeked', handlePlaybackSeeked);
-        window.addEventListener('playback:seek-drag-start', handleSeekDragStart);
-        removePlaybackSeekedListener = () => window.removeEventListener('mediaSession:seeked', handlePlaybackSeeked);
-        removeSeekDragStartListener = () => window.removeEventListener('playback:seek-drag-start', handleSeekDragStart);
-    }
-
-    unwatchPlaying = watch(
-        () => playing.value,
-        isPlaying => {
-            sendPlayState({ force: true });
-
-            if (isPlaying) {
-                startDesktopLyricSync();
-                sendLyricProgress({ force: true });
-                return;
-            }
-
-            stopDesktopLyricSync();
-            sendLyricProgress({ force: true });
-        },
-        { immediate: true }
-    );
-
-    unwatchIsDesktopLyricOpen = watch(
-        () => isDesktopLyricOpen.value,
-        isOpen => {
-            if (isOpen) {
-                sendCurrentLyricData({ force: true });
-                sendPlayState({ force: true });
-                sendLyricProgress({ force: true });
-                startDesktopLyricSync();
-                return;
-            }
-
-            stopDesktopLyricSync();
-            clearSongChangeTimer();
-            clearProgressTimer();
-        },
-        { immediate: true }
-    );
-
-    unwatchSongSnapshot = watch(
-        () => [
-            songId.value,
-            currentIndex.value,
-            lyricsObjArr.value,
-            showSongTranslation.value,
-            coverBlur.value,
-            localBase64Img.value,
-            videoIsPlaying.value,
-        ],
-        () => {
-            scheduleSongChangePush(0);
-        }
-    );
-
-    unwatchProgress = watch(
-        () => progress.value,
-        (nextProgress, previousProgress) => {
-            if (!isDesktopLyricOpen.value) return;
-            if (progressDragActive) return;
-            if (!playing.value) {
-                scheduleProgressPush(0, { force: true });
-                return;
-            }
-
-            if (typeof previousProgress !== 'number' || Math.abs(nextProgress - previousProgress) > 1.2) {
-                scheduleProgressPush(0, { force: true });
-            }
-        }
-    );
-
-    unwatchCurrentLyricIndex = watch(
-        () => currentLyricIndex.value,
-        () => {
-            if (!isDesktopLyricOpen.value || playing.value) return;
-            scheduleProgressPush(0, { force: true });
-        }
-    );
-};
-
-export const destroyDesktopLyric = () => {
-    stopDesktopLyricSync();
-    clearSongChangeTimer();
-    clearProgressTimer();
-
-    if (unwatchPlaying) {
-        unwatchPlaying();
-        unwatchPlaying = null;
-    }
-    if (unwatchIsDesktopLyricOpen) {
-        unwatchIsDesktopLyricOpen();
-        unwatchIsDesktopLyricOpen = null;
-    }
-    if (unwatchSongSnapshot) {
-        unwatchSongSnapshot();
-        unwatchSongSnapshot = null;
-    }
-    if (unwatchProgress) {
-        unwatchProgress();
-        unwatchProgress = null;
-    }
-    if (unwatchCurrentLyricIndex) {
-        unwatchCurrentLyricIndex();
-        unwatchCurrentLyricIndex = null;
-    }
-    removeLyricDataRequestListener?.();
-    removeLyricDataRequestListener = null;
-    removeDesktopLyricClosedListener?.();
-    removeDesktopLyricClosedListener = null;
-    removePlaybackSeekedListener?.();
-    removePlaybackSeekedListener = null;
-    removeSeekDragStartListener?.();
-    removeSeekDragStartListener = null;
-
-    lastPayloadByType.clear();
-    progressDragActive = false;
-    bridgeInitialized = false;
-};

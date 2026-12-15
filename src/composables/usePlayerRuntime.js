@@ -1,23 +1,17 @@
-import { watch } from 'vue';
+import { computed, effectScope, onScopeDispose, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import pinia from '../store/pinia';
 import { usePlayerStore } from '../store/playerStore';
-import { buildLyricsTimeline, findLyricIndexAtTime } from '../utils/lyricCore';
+import { buildLyricsTimeline, createLyricIndexLookup } from '../utils/lyricCore';
 import { applyLyricLineOffsets, getLyricOffsetSongKey } from '../utils/lyricLineOffset';
-import { getPlaybackSnapshot, PLAYBACK_TICK_FAST_INTERVAL_MS, subscribePlaybackTick } from '../utils/player/playbackTicker';
-import { hasUsableLyricPayload } from '../utils/player/lyricPayload';
+import { getSafeCurrentSeek, PLAYBACK_TICK_FAST_INTERVAL_MS, subscribePlaybackTick } from '../utils/player/playbackTicker';
 import { getIndexedSong } from '../utils/songList';
 
 export const LYRIC_INDEX_SYNC_BIAS_SEC = 0.2;
 
 let stopLyricTicker = null;
-let unwatchSongSignature = null;
-let unwatchLyric = null;
-let unwatchPlaying = null;
-let removeSeekDragStartListener = null;
-let removePlaybackSeekedListener = null;
+let runtime = null;
 let lyricSeekSettleTimer = null;
-let initialized = false;
 const LYRIC_SEEK_SETTLE_MS = 700;
 
 const playerStore = usePlayerStore(pinia);
@@ -65,29 +59,30 @@ function applyCurrentLyricIndex(index) {
     playerStore.currentLyricIndex = normalizedIndex;
 }
 
+// 调整单行偏移时复用原始时间轴，不重新解析整首歌词。
+const sourceTimeline = computed(() => buildLyricsTimeline(lyric.value, {
+    songDurationSec: getCurrentSongDurationSec(),
+    isLocal: getCurrentSong()?.type === 'local',
+}));
+const locateLyric = computed(() => createLyricIndexLookup(lyricsObjArr.value));
+
+function clearTimeline() {
+    playerStore.lyricsObjArr = null;
+    applyCurrentLyricIndex(-1);
+}
+
 function rebuildLyricsTimeline() {
-    if (!lyric.value) {
-        playerStore.lyricsObjArr = null;
-        applyCurrentLyricIndex(-1);
-        return;
-    }
-
-    const currentSong = getCurrentSong();
-    const timeline = buildLyricsTimeline(lyric.value, {
-        songDurationSec: getCurrentSongDurationSec(),
-        isLocal: currentSong?.type === 'local',
-    });
-
+    if (!lyric.value) return clearTimeline();
     playerStore.lyricsObjArr = applyLyricLineOffsets(
-        timeline,
+        sourceTimeline.value,
         lyricLineOffsets.value,
-        getLyricOffsetSongKey(currentSong)
+        getLyricOffsetSongKey(getCurrentSong())
     );
-    syncLyricIndexForSeek(getPlaybackSnapshot().seek);
+    syncLyricIndexForSeek(getSafeCurrentSeek());
 }
 
 export function syncLyricIndexForSeek(seekSeconds) {
-    const nextIndex = findLyricIndexAtTime(lyricsObjArr.value, seekSeconds, LYRIC_INDEX_SYNC_BIAS_SEC);
+    const nextIndex = locateLyric.value(seekSeconds, LYRIC_INDEX_SYNC_BIAS_SEC);
     applyCurrentLyricIndex(nextIndex);
     return nextIndex;
 }
@@ -122,77 +117,35 @@ function settleLyricIndexAfterSeek(seekSeconds) {
 }
 
 export function initLyricRuntime() {
-    if (initialized) return;
-    initialized = true;
-
-    unwatchSongSignature = watch(
-        () => songId.value,
-        () => {
-            playerStore.lyricsObjArr = null;
-            applyCurrentLyricIndex(-1);
-        },
-        { immediate: true }
-    );
-
-    unwatchLyric = watch(
-        () => [lyric.value, lyricLineOffsets.value],
-        () => {
-            rebuildLyricsTimeline();
-        },
-        { immediate: true }
-    );
-
-    unwatchPlaying = watch(
-        () => playing.value,
-        isPlaying => {
-            if (isPlaying) {
-                syncLyricIndexForSeek(getPlaybackSnapshot().seek);
-                startLyricIndexSync();
-                return;
-            }
-
+    if (runtime) return;
+    runtime = effectScope();
+    runtime.run(() => {
+        watch(songId, clearTimeline, { immediate: true });
+        watch([lyric, lyricLineOffsets], rebuildLyricsTimeline, { immediate: true });
+        watch(playing, isPlaying => {
+            if (isPlaying) return startLyricIndexSync();
             clearLyricSeekSettleTimer();
             stopLyricIndexSync();
-        },
-        { immediate: true }
-    );
+        }, { immediate: true });
 
-    if (typeof window !== 'undefined') {
+        if (typeof window === 'undefined') return;
         const handleSeekDragStart = () => {
             clearLyricSeekSettleTimer();
             stopLyricIndexSync();
         };
-        const handlePlaybackSeeked = event => {
-            settleLyricIndexAfterSeek(event?.detail?.toTime);
-        };
-
+        const handlePlaybackSeeked = event => settleLyricIndexAfterSeek(event?.detail?.toTime);
         window.addEventListener('playback:seek-drag-start', handleSeekDragStart);
         window.addEventListener('mediaSession:seeked', handlePlaybackSeeked);
-        removeSeekDragStartListener = () => window.removeEventListener('playback:seek-drag-start', handleSeekDragStart);
-        removePlaybackSeekedListener = () => window.removeEventListener('mediaSession:seeked', handlePlaybackSeeked);
-    }
+        onScopeDispose(() => {
+            window.removeEventListener('playback:seek-drag-start', handleSeekDragStart);
+            window.removeEventListener('mediaSession:seeked', handlePlaybackSeeked);
+        });
+    });
 }
 
 export function destroyLyricRuntime() {
+    runtime?.stop();
+    runtime = null;
     clearLyricSeekSettleTimer();
     stopLyricIndexSync();
-
-    if (unwatchSongSignature) {
-        unwatchSongSignature();
-        unwatchSongSignature = null;
-    }
-    if (unwatchLyric) {
-        unwatchLyric();
-        unwatchLyric = null;
-    }
-    if (unwatchPlaying) {
-        unwatchPlaying();
-        unwatchPlaying = null;
-    }
-    removeSeekDragStartListener?.();
-    removeSeekDragStartListener = null;
-    removePlaybackSeekedListener?.();
-    removePlaybackSeekedListener = null;
-
-    initialized = false;
 }

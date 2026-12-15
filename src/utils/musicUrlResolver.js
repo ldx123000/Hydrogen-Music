@@ -1,3 +1,4 @@
+import { tracks, audioMetadata } from './player/playbackCache'
 import { getMatchedMusicUrl, getMusicUrl } from '../api/song'
 import { getPreferredQuality } from './quality'
 import { hasNoCopyrightAlternativeHint } from './restrictedPlaybackAvailability'
@@ -5,14 +6,7 @@ import { hasNoCopyrightAlternativeHint } from './restrictedPlaybackAvailability'
 const ADVANCED_QUALITY_LEVELS = new Set(['jyeffect', 'sky', 'dolby', 'jymaster'])
 const LINEAR_FALLBACK_ORDER = ['hires', 'lossless', 'exhigh', 'higher', 'standard']
 const LINEAR_LEVEL_RANK = new Map(LINEAR_FALLBACK_ORDER.map((level, index) => [level, index]))
-const TRACK_INFO_CACHE_TTL_MS = 10 * 60 * 1000
-const TRACK_INFO_CACHE_LIMIT = 80
-const trackInfoCache = new Map()
-const pendingTrackInfoRequests = new Map()
-const REMOTE_AUDIO_METADATA_CACHE_TTL_MS = 30 * 60 * 1000
-const REMOTE_AUDIO_METADATA_CACHE_LIMIT = 80
-const remoteAudioMetadataCache = new Map()
-const pendingRemoteAudioMetadataRequests = new Map()
+
 const MATCHED_AUDIO_SAMPLE_RATE = 44100
 const MATCHED_AUDIO_BITRATE_BY_LEVEL = Object.freeze({
     standard: 128000,
@@ -26,20 +20,6 @@ const IPHONE_PLAYBACK_REQUEST_PARAMS = Object.freeze({
 
 function extractTrackInfo(songInfo) {
     return songInfo && songInfo.data && songInfo.data[0] ? songInfo.data[0] : null
-}
-
-function inferTrackType(url, fallback = '') {
-    const normalizedFallback = String(fallback || '').trim().replace(/^\./, '').toLowerCase()
-    if (normalizedFallback) return normalizedFallback
-
-    try {
-        const pathname = new URL(url).pathname || ''
-        const matched = pathname.match(/\.([a-z0-9]+)$/i)
-        return matched?.[1]?.toLowerCase() || ''
-    } catch (_) {
-        const matched = String(url || '').match(/\.([a-z0-9]+)(?:\?|#|$)/i)
-        return matched?.[1]?.toLowerCase() || ''
-    }
 }
 
 function normalizePositiveNumber(value) {
@@ -69,68 +49,19 @@ function inferMatchedLevelFromMetadata(trackInfo, metadata) {
     return trackInfo?.level || 'exhigh'
 }
 
-function getRemoteAudioMetadataCacheKey(url) {
-    return typeof url === 'string' && url.trim() ? url.trim() : ''
-}
-
-function readCachedRemoteAudioMetadata(cacheKey) {
-    const cached = cacheKey ? remoteAudioMetadataCache.get(cacheKey) : null
-    if (!cached) return null
-    if (Date.now() - cached.createdAt > REMOTE_AUDIO_METADATA_CACHE_TTL_MS) {
-        remoteAudioMetadataCache.delete(cacheKey)
-        return null
-    }
-    return cached.metadata
-}
-
-function writeCachedRemoteAudioMetadata(cacheKey, metadata) {
-    if (!cacheKey || !metadata || typeof metadata !== 'object') return
-    remoteAudioMetadataCache.set(cacheKey, {
-        metadata,
-        createdAt: Date.now(),
-    })
-
-    if (remoteAudioMetadataCache.size <= REMOTE_AUDIO_METADATA_CACHE_LIMIT) return
-    const oldestKey = remoteAudioMetadataCache.keys().next().value
-    if (oldestKey) remoteAudioMetadataCache.delete(oldestKey)
-}
-
-async function requestRemoteAudioMetadata(url) {
-    if (typeof windowApi === 'undefined' || typeof windowApi.getRemoteAudioMetadata !== 'function') return null
-    const cacheKey = getRemoteAudioMetadataCacheKey(url)
-    if (!cacheKey) return null
-
-    const cached = readCachedRemoteAudioMetadata(cacheKey)
-    if (cached) return cached
-
-    const pendingRequest = pendingRemoteAudioMetadataRequests.get(cacheKey)
-    if (pendingRequest) return pendingRequest
-
-    const requestPromise = windowApi.getRemoteAudioMetadata({
-        url: cacheKey,
-        option: {
-            timeout: 8000,
-            headers: {
-                Accept: 'audio/*,*/*',
-            },
-        },
-    }).then(metadata => {
-        if (metadata && typeof metadata === 'object') {
-            writeCachedRemoteAudioMetadata(cacheKey, metadata)
-            return metadata
-        }
-        return null
-    }).catch(error => {
-        console.warn('获取替代音源元数据失败:', error)
-        return null
-    }).finally(() => {
-        if (pendingRemoteAudioMetadataRequests.get(cacheKey) === requestPromise) {
-            pendingRemoteAudioMetadataRequests.delete(cacheKey)
+function requestRemoteAudioMetadata(url) {
+    return audioMetadata.load(url, async () => {
+        if (typeof windowApi === 'undefined' || !windowApi.getRemoteAudioMetadata) return null
+        try {
+            const metadata = await windowApi.getRemoteAudioMetadata({
+                url, option: { timeout: 8000, headers: { Accept: 'audio/*,*/*' } },
+            })
+            return metadata && typeof metadata === 'object' ? metadata : null
+        } catch (error) {
+            console.warn('获取替代音源元数据失败:', error)
+            return null
         }
     })
-
-    pendingRemoteAudioMetadataRequests.set(cacheKey, requestPromise)
-    return requestPromise
 }
 
 function applyMatchedAudioMetadata(trackInfo, metadata) {
@@ -165,7 +96,8 @@ function normalizeMatchedTrackInfo(id, matchedInfo, preferredLevel) {
     const url = matchedInfo.proxyUrl || matchedInfo.data
     if (!url || typeof url !== 'string') return null
 
-    const type = inferTrackType(url, 'mp3')
+    // 代理地址可能不带扩展名。先使用可识别的格式，实际探测结果优先。
+    const type = /\.flac$/i.test(url.split(/[?#]/, 1)[0]) ? 'flac' : 'mp3'
     const normalizedPreferredLevel = getPreferredQuality(preferredLevel)
     const level = type === 'flac'
         ? (normalizedPreferredLevel === 'hires' ? 'hires' : 'lossless')
@@ -220,57 +152,9 @@ async function requestTrack(id, level, requestParams = {}) {
     return extractTrackInfo(songInfo)
 }
 
-function hydrateMatchedTrackMetadataInBackground(trackInfo, cacheKey = '') {
-    if (!trackInfo?.url) return
-    void requestRemoteAudioMetadata(trackInfo.url).then(metadata => {
-        const hydratedTrackInfo = applyMatchedAudioMetadata(trackInfo, metadata)
-        writeCachedTrackInfo(cacheKey, hydratedTrackInfo)
-    })
-}
-
-async function requestMatchedTrack(id, preferredLevel, options = {}) {
-    const matchedInfo = await getMatchedMusicUrl(id)
-    const trackInfo = normalizeMatchedTrackInfo(id, matchedInfo, preferredLevel)
-    if (!trackInfo) return null
-
-    const metadataCacheKey = getRemoteAudioMetadataCacheKey(trackInfo.url)
-    const cachedMetadata = readCachedRemoteAudioMetadata(metadataCacheKey)
-    if (cachedMetadata) return applyMatchedAudioMetadata(trackInfo, cachedMetadata)
-
-    if (options.waitForMetadata === true) {
-        const metadata = await requestRemoteAudioMetadata(trackInfo.url)
-        return applyMatchedAudioMetadata(trackInfo, metadata)
-    }
-
-    hydrateMatchedTrackMetadataInBackground(trackInfo, options.cacheKey)
-    return trackInfo
-}
-
 function getTrackCacheKey(id, preferredLevel) {
     const normalizedId = id === null || id === undefined ? '' : String(id)
     return normalizedId ? `${normalizedId}:${preferredLevel}` : ''
-}
-
-function readCachedTrackInfo(cacheKey) {
-    const cached = cacheKey ? trackInfoCache.get(cacheKey) : null
-    if (!cached) return null
-    if (Date.now() - cached.createdAt > TRACK_INFO_CACHE_TTL_MS) {
-        trackInfoCache.delete(cacheKey)
-        return null
-    }
-    return cached.trackInfo
-}
-
-function writeCachedTrackInfo(cacheKey, trackInfo) {
-    if (!cacheKey || !isPlayableTrack(trackInfo)) return
-    trackInfoCache.set(cacheKey, {
-        trackInfo,
-        createdAt: Date.now(),
-    })
-
-    if (trackInfoCache.size <= TRACK_INFO_CACHE_LIMIT) return
-    const oldestKey = trackInfoCache.keys().next().value
-    if (oldestKey) trackInfoCache.delete(oldestKey)
 }
 
 async function resolveTrackByQualityPreferenceUncached(id, normalizedPreferredLevel) {
@@ -313,56 +197,24 @@ async function resolveTrackByQualityPreferenceUncached(id, normalizedPreferredLe
 }
 
 export async function resolveTrackByQualityPreference(id, preferredLevel, options = {}) {
-    const normalizedPreferredLevel = getPreferredQuality(preferredLevel)
-    const cacheKey = getTrackCacheKey(id, normalizedPreferredLevel)
-
-    if (!options.force) {
-        const cachedTrackInfo = readCachedTrackInfo(cacheKey)
-        if (cachedTrackInfo) return cachedTrackInfo
-        const pendingRequest = pendingTrackInfoRequests.get(cacheKey)
-        if (pendingRequest) return pendingRequest
-    }
-
-    const requestPromise = resolveTrackByQualityPreferenceUncached(id, normalizedPreferredLevel)
-        .then(trackInfo => {
-            writeCachedTrackInfo(cacheKey, trackInfo)
-            return trackInfo
-        })
-        .finally(() => {
-            if (pendingTrackInfoRequests.get(cacheKey) === requestPromise) {
-                pendingTrackInfoRequests.delete(cacheKey)
-            }
-        })
-
-    if (cacheKey) pendingTrackInfoRequests.set(cacheKey, requestPromise)
-    return requestPromise
+    const level = getPreferredQuality(preferredLevel)
+    return tracks.load(getTrackCacheKey(id, level),
+        () => resolveTrackByQualityPreferenceUncached(id, level), options.force)
 }
 
 export async function resolveMatchedTrackByQualityPreference(id, preferredLevel, options = {}) {
-    const normalizedPreferredLevel = getPreferredQuality(preferredLevel)
-    const cacheKey = getTrackCacheKey(id, `matched:${normalizedPreferredLevel}`)
+    const level = getPreferredQuality(preferredLevel)
+    const key = getTrackCacheKey(id, 'matched:' + level)
+    const track = await tracks.load(key, async () =>
+        normalizeMatchedTrackInfo(id, await getMatchedMusicUrl(id), level), options.force)
+    if (!track) return null
 
-    if (!options.force) {
-        const cachedTrackInfo = readCachedTrackInfo(cacheKey)
-        if (cachedTrackInfo) return cachedTrackInfo
-        const pendingRequest = pendingTrackInfoRequests.get(cacheKey)
-        if (pendingRequest) return pendingRequest
-    }
-
-    const requestPromise = requestMatchedTrack(id, normalizedPreferredLevel, {
-        cacheKey,
-        waitForMetadata: options.waitForMetadata === true,
-    }).then(trackInfo => {
-        writeCachedTrackInfo(cacheKey, trackInfo)
-        return trackInfo
-    }).finally(() => {
-        if (pendingTrackInfoRequests.get(cacheKey) === requestPromise) {
-            pendingTrackInfoRequests.delete(cacheKey)
-        }
-    })
-
-    if (cacheKey) pendingTrackInfoRequests.set(cacheKey, requestPromise)
-    return requestPromise
+    // 地址和音频信息分开缓存。下载必须等待真实格式，播放可以先用地址。
+    const url = track.url.trim()
+    const cached = audioMetadata.get(url)
+    if (cached) return applyMatchedAudioMetadata(track, cached)
+    const metadata = requestRemoteAudioMetadata(url)
+    return options.waitForMetadata ? applyMatchedAudioMetadata(track, await metadata) : track
 }
 
 export async function resolveTrackWithMatchedFallback(song, preferredLevel, options = {}) {
@@ -374,6 +226,7 @@ export async function resolveTrackWithMatchedFallback(song, preferredLevel, opti
         : null
     if (isPlayableTrack(trackInfo) || !hasNoCopyrightAlternativeHint(song)) return trackInfo
     return resolveMatchedTrackByQualityPreference(song?.id ?? playbackId, preferredLevel, {
+        force: options.force === true,
         waitForMetadata: options.waitForMatchedMetadata === true,
     })
 }

@@ -1,13 +1,12 @@
+import { createRequestCache } from '../utils/requestCache.mjs'
+
 const SIREN_API_BASE = 'https://monster-siren.hypergryph.com/api'
 const DEFAULT_REQUEST_TIMEOUT = 15000
 
-const albumsCache = {
-    value: null,
-    promise: null,
-}
-const albumDetailCache = new Map()
-const songCache = new Map()
-const lyricCache = new Map()
+const albumsCache = createRequestCache({ limit: 1 })
+const albumDetailCache = createRequestCache({ limit: 80 })
+const songCache = createRequestCache({ limit: 160 })
+const lyricCache = createRequestCache({ limit: 80 })
 
 function buildRequestConfig(extraOptions = {}) {
     const headers = {
@@ -40,55 +39,31 @@ async function requestSirenJson(path, options = {}) {
 }
 
 export async function getSirenAlbums(force = false) {
-    if (!force && Array.isArray(albumsCache.value)) return albumsCache.value
-    if (!force && albumsCache.promise) return albumsCache.promise
-
-    albumsCache.promise = requestSirenJson('/albums')
-        .then(data => {
-            albumsCache.value = Array.isArray(data) ? data : []
-            return albumsCache.value
-        })
-        .finally(() => {
-            albumsCache.promise = null
-        })
-
-    return albumsCache.promise
+    return albumsCache.load('albums', async () => {
+        const data = await requestSirenJson('/albums')
+        return Array.isArray(data) ? data : []
+    }, force)
 }
 
 export async function getSirenAlbumDetail(albumCid, options = {}) {
     const cacheKey = String(albumCid || '').trim()
     if (!cacheKey) throw new Error('缺少专辑 ID')
-    if (!options.force && albumDetailCache.has(cacheKey)) return albumDetailCache.get(cacheKey)
-
-    const data = await requestSirenJson(`/album/${encodeURIComponent(cacheKey)}/detail`)
-    albumDetailCache.set(cacheKey, data)
-    return data
+    return albumDetailCache.load(cacheKey, () => requestSirenJson(`/album/${encodeURIComponent(cacheKey)}/detail`), options.force)
 }
 
 export async function getSirenSong(songCid, options = {}) {
     const cacheKey = String(songCid || '').trim()
     if (!cacheKey) throw new Error('缺少歌曲 ID')
-    if (!options.force && songCache.has(cacheKey)) return songCache.get(cacheKey)
-
-    const data = await requestSirenJson(`/song/${encodeURIComponent(cacheKey)}`)
-    songCache.set(cacheKey, data)
-    return data
+    return songCache.load(cacheKey, () => requestSirenJson(`/song/${encodeURIComponent(cacheKey)}`), options.force)
 }
 
 export async function getSirenLyricText(lyricUrl, options = {}) {
     const cacheKey = String(lyricUrl || '').trim()
     if (!cacheKey) return ''
-    if (!options.force && lyricCache.has(cacheKey)) return lyricCache.get(cacheKey)
-
-    const payload = await requestViaMain(cacheKey, {
-        timeout: DEFAULT_REQUEST_TIMEOUT,
-        responseType: 'text',
-        headers: {
-            Accept: 'text/plain, */*',
-        },
-    })
-
-    const lyricText = typeof payload === 'string' ? payload : String(payload || '')
-    lyricCache.set(cacheKey, lyricText)
-    return lyricText
+    return lyricCache.load(cacheKey, async () => {
+        const payload = await requestViaMain(cacheKey, {
+            responseType: 'text', headers: { Accept: 'text/plain, */*' },
+        })
+        return typeof payload === 'string' ? payload : String(payload || '')
+    }, options.force)
 }

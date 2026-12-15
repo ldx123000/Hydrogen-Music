@@ -80,6 +80,7 @@ const BASE_FILE_PATTERNS = [
   'src/assets/icon/**/*',
   'src/electron/**/*',
   'src/shared/cookies.mjs',
+  'src/shared/lrc.mjs',
   'src/shared/settingsDefaults.json',
   'src/shared/settingsSchema.mjs',
   '!**/.DS_Store',

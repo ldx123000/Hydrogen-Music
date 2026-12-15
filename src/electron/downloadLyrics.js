@@ -1,12 +1,4 @@
-// 兼容 [mm:ss:cc]、[mm:ss.xxx] 和全角分隔符。用整数毫秒对齐原文、翻译和罗马音。
-const timeTag = /\[(\d{1,3})\s*[:：.\uFF0E\u3002,，;；/\-_\s]\s*(\d{1,2})(?:\s*[:：.\uFF0E\u3002,，;；/\-_\s]\s*(\d{1,3}))?\]/g
-const metadataLine = /^\s*\[(?:ar|ti|al|by|offset|re|ve|au|length|language|lang)\s*:[^\]]*\]\s*$/i
-
-function formatTime(ms) {
-  const minutes = String(Math.floor(ms / 60000)).padStart(2, '0')
-  const seconds = String(Math.floor(ms / 1000) % 60).padStart(2, '0')
-  return '[' + minutes + ':' + seconds + '.' + String(ms % 1000).padStart(3, '0') + ']'
-}
+const { timeTag, timeTagMs, metadataLine, formatTime } = require('../shared/lrc.mjs')
 
 function buildDownloadLyrics({ lyrics, fileName, artists, album }) {
   const timeline = new Map()
@@ -22,8 +14,8 @@ function buildDownloadLyrics({ lyrics, fileName, artists, album }) {
       beforeFirstTag = false
       const line = raw.replace(timeTag, '').trim()
       if (!line) continue
-      for (const [, minutes, seconds, fraction = ''] of tags) {
-        const ms = minutes * 60000 + seconds * 1000 + Number(fraction.padEnd(3, '0'))
+      for (const tag of tags) {
+        const ms = timeTagMs(tag)
         if (!timeline.has(ms)) timeline.set(ms, [])
         timeline.get(ms).push(line)
       }

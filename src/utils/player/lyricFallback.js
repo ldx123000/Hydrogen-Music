@@ -1,10 +1,12 @@
+import { createRequestCache } from '../requestCache.mjs'
+import { lyricRequests } from './playbackCache'
 import { search as searchMusic } from '../../api/other'
 import { getLyric } from '../../api/song'
 import { getCloudLyric } from '../../api/cloud'
 import pinia from '../../store/pinia'
 import { useCloudStore } from '../../store/cloudStore'
 import { useUserStore } from '../../store/userStore'
-import { createUnavailableLyric, hasUsableLyricPayload, isPlaceholderLyricPayload, normalizeLyricPayload, splitCombinedCloudLyricPayload } from './lyricPayload'
+import { createUnavailableLyric, hasUsableLyricPayload, splitCombinedCloudLyricPayload } from './lyricPayload'
 
 const CLOUD_LYRIC_SEARCH_LIMIT = 8
 const CLOUD_LYRIC_DURATION_TOLERANCE_MS = 8000
@@ -13,7 +15,7 @@ const PUBLIC_LYRIC_TIMEOUT_MS = 6000
 const PUBLIC_LYRIC_DURATION_TOLERANCE_SEC = 8
 const ARTIST_NAME_SPLIT_REGEX = /\s*(?:\/|／|、|,|，|;|；|&|＆|\band\b|\bwith\b|\bx\b|×|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b)\s*/i
 const CLOUD_ARTIST_NAME_SPLIT_REGEX = /\s*[;；]\s*/
-const cloudLyricFallbackCache = new Map()
+const cloudLyricFallbackCache = createRequestCache({ limit: 80, accept: hasUsableLyricPayload })
 const UNKNOWN_ARTIST_NAMES = new Set(['未知艺术家', 'unknown', '<unknown>', '未知', ''])
 
 function normalizeCloudArtistNameKey(value) {
@@ -152,6 +154,7 @@ function getAlbumName(song) {
 
 function getCloudLyricFallbackCacheKey(song) {
     return [
+        getCurrentCloudLyricUserId(),
         song?.id || '',
         song?.hmCloudId || '',
         getSongTitle(song),
@@ -161,13 +164,7 @@ function getCloudLyricFallbackCacheKey(song) {
 }
 
 function getCurrentCloudLyricUserId() {
-    try {
-        const userStore = useUserStore()
-        const userId = userStore?.user?.userId
-        return userId == null || userId === '' ? '' : String(userId)
-    } catch (_) {
-        return ''
-    }
+    return String(useUserStore(pinia).user?.userId ?? '')
 }
 
 function getCloudDiskSongId(song) {
@@ -183,29 +180,10 @@ function getSongIdLike(value) {
     return value == null || value === '' ? '' : String(value)
 }
 
-function getCloudStoreSongItemByTrackId(trackId) {
-    const normalizedTrackId = getSongIdLike(trackId)
-    if (!normalizedTrackId) return null
-
-    try {
-        const cloudStore = useCloudStore(pinia)
-        const cloudSongs = Array.isArray(cloudStore?.cloudSongs) ? cloudStore.cloudSongs : []
-        return cloudSongs.find(item => {
-            const candidateIds = [
-                item?.simpleSong?.id,
-                item?.songId,
-            ].map(getSongIdLike).filter(Boolean)
-            return candidateIds.includes(normalizedTrackId)
-        }) || null
-    } catch (_) {
-        return null
-    }
-}
-
 function resolveCloudDiskSong(songOrId) {
     const song = songOrId && typeof songOrId === 'object' ? songOrId : null
     const trackId = getSongIdLike(song || songOrId)
-    const cloudItem = getCloudStoreSongItemByTrackId(trackId)
+    const cloudItem = trackId && useCloudStore(pinia).itemsByTrackId.get(trackId)
     if (!cloudItem) return song
 
     const cloudSong = markCloudDiskSong(cloudItem?.simpleSong, cloudItem)
@@ -303,7 +281,6 @@ function scoreCandidate(candidate, song) {
     const durationClose = durationDelta <= CLOUD_LYRIC_DURATION_TOLERANCE_MS
 
     const hasStrongSecondarySignal = artistMatch || albumMatch || durationClose
-    if (!exactTitle && !looseTitle) return -1
     if (!exactTitle && !hasStrongSecondarySignal) return -1
 
     let score = exactTitle ? 60 : 30
@@ -481,7 +458,7 @@ async function findEmbeddedCloudLyric(song) {
             sid: cloudSongId,
             timestamp: Date.now(),
         })
-        const lyric = splitCombinedCloudLyricPayload(normalizeLyricPayload(rawLyric))
+        const lyric = splitCombinedCloudLyricPayload(rawLyric)
         if (hasUsableLyricPayload(lyric)) return withLyricSource(lyric, 'cloud')
     } catch (_) {}
 
@@ -499,30 +476,24 @@ async function findCloudLyricFallback(song) {
 
 async function getCloudLyricFallback(song) {
     const cacheKey = getCloudLyricFallbackCacheKey(song)
-    if (!cacheKey) return null
-    if (!cloudLyricFallbackCache.has(cacheKey)) {
-        const fallbackPromise = findCloudLyricFallback(song)
-            .catch(() => null)
-            .then(lyric => {
-                if (!hasUsableLyricPayload(lyric)) cloudLyricFallbackCache.delete(cacheKey)
-                return lyric
-            })
-        cloudLyricFallbackCache.set(cacheKey, fallbackPromise)
-    }
-    return cloudLyricFallbackCache.get(cacheKey)
+    return cloudLyricFallbackCache.load(cacheKey, () => findCloudLyricFallback(song)).catch(error => {
+        console.warn('查找云盘备用歌词失败:', error)
+        return null
+    })
 }
 
 export async function getLyricWithCloudFallback(songOrId) {
     const song = resolveCloudDiskSong(songOrId)
     const lyricId = song ? song.id : songOrId
     const cloudSongId = getCloudDiskSongId(song)
-    const hasCloudContext = !!cloudSongId
+    const hasCloudContext = !!cloudSongId || isCloudDiskSong(song)
+    const userId = hasCloudContext && getCurrentCloudLyricUserId()
     let primaryLyric = null
     let primaryError = null
 
     if (lyricId) {
         try {
-            primaryLyric = await getLyric(lyricId)
+            primaryLyric = await lyricRequests.load(String(lyricId), () => getLyric(lyricId))
         } catch (error) {
             primaryError = error
         }
@@ -530,15 +501,11 @@ export async function getLyricWithCloudFallback(songOrId) {
 
     if (hasUsableLyricPayload(primaryLyric)) return primaryLyric
 
-    if (hasCloudContext || isCloudDiskSong(song)) {
+    if (hasCloudContext && userId === getCurrentCloudLyricUserId()) {
         const fallbackLyric = await getCloudLyricFallback(song)
         if (hasUsableLyricPayload(fallbackLyric)) return fallbackLyric
     }
 
     if (primaryError) throw primaryError
-    if (isPlaceholderLyricPayload(primaryLyric)) return createUnavailableLyric()
-
-    const normalizedPrimaryLyric = normalizeLyricPayload(primaryLyric)
-    if (!hasUsableLyricPayload(normalizedPrimaryLyric)) return createUnavailableLyric()
-    return normalizedPrimaryLyric
+    return createUnavailableLyric()
 }

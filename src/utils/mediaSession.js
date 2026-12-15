@@ -77,7 +77,6 @@ export function initMediaSession() {
   const POS_MIN_INTERVAL_BURST = 450
   const POS_MIN_DELTA_BURST = 0.2
   let lastPos = -1
-  let lastDur = -1
   let lastTs = 0
   let lastMetadataDuration = 0
   let burstUntil = 0
@@ -115,7 +114,6 @@ export function initMediaSession() {
         position = 0
       }
       window.playerApi?.sendPlayerCurrentTrackTime?.(position)
-      lastDur = duration
       lastPos = position
       lastTs = Date.now()
       if (!mediaSession || typeof mediaSession.setPositionState !== 'function') return
@@ -226,7 +224,10 @@ export function initMediaSession() {
 
   // Static strategy
   // 1) 仅在曲目切换时设置元数据并进度归零
-  watch([songList, currentIndex, playMode, shuffledList, shuffleIndex, songId, showSongTranslation], () => updateMetadata(), { immediate: true })
+  watch([songId, currentIndex, songList, playMode, shuffledList, shuffleIndex, showSongTranslation],
+    ([id, index], [previousId, previousIndex]) =>
+      updateMetadata({ resetPosition: id !== previousId || index !== previousIndex }),
+    { immediate: true })
   // 1.5) 歌曲真实时长通常在加载后才出现；刷新 metadata，但不重置系统进度。
   watch(time, () => updateMetadataDuration(), { immediate: true })
   // 2) 仅在播放状态切换时刷新一次位置（不走每秒更新）
@@ -247,7 +248,7 @@ export function initMediaSession() {
     // 本地音乐封面异步到达后，补一次 metadata（仅当当前曲目未切换）
     window.addEventListener('mediaSession:updateArtwork', () => {
       // 仅刷新 metadata，不动 position，避免产生闪烁；macOS 下只更新一次 artwork
-      updateMetadata()
+      updateMetadata({ resetPosition: false })
     })
   } catch (_) {}
 }

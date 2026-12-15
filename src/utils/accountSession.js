@@ -50,12 +50,12 @@ function scheduleCloudDiskDataPreload(profile) {
     }, { timeout: 1800, fallbackDelay: 900 }).catch(() => {})
 }
 
-async function ensureCsrfCookie() {
+async function ensureCsrfCookie(token) {
     if (getCookie('__csrf')) return
 
     try {
         const refreshResult = await refreshLogin()
-        updateStoredAuthCookies(refreshResult)
+        if (isAccountSessionTokenActive(token)) updateStoredAuthCookies(refreshResult)
     } catch (error) {
         console.warn('刷新网易云登录 Cookie 失败:', error)
     }
@@ -74,35 +74,23 @@ async function hydrateAccountSession(token) {
         return profile
     }
 
-    try {
-        const likelistResult = await getLikelist(profile.userId)
-        if (isAccountSessionTokenActive(token)) {
-            userStore.updateLikelist(likelistResult?.ids)
-        }
-    } catch (error) {
-        if (isAccountSessionTokenActive(token)) {
-            userStore.updateLikelist([])
-        }
-        console.error('加载喜欢列表失败:', error)
-    }
-
-    try {
-        const playlistResult = await getUserPlaylist({
-            uid: profile.userId,
-            limit: 50,
-            offset: 0,
-            timestamp: Date.now(),
-        })
-        if (isAccountSessionTokenActive(token)) {
-            userStore.updateFavoritePlaylistMeta(resolveFavoritePlaylistMeta(playlistResult?.playlist, profile.userId))
-        }
-    } catch (error) {
-        if (isAccountSessionTokenActive(token)) {
-            userStore.updateFavoritePlaylistMeta(null)
-        }
-        console.error('加载喜欢歌单信息失败:', error)
-    }
-
+    // 两个请求只依赖用户 ID。分别更新，单个失败不阻塞另一项。
+    const isCurrent = () => isAccountSessionTokenActive(token) && userStore.user?.userId === profile.userId
+    await Promise.all([
+        getLikelist(profile.userId).then(result => {
+            if (isCurrent()) userStore.updateLikelist(result?.ids)
+        }).catch(error => {
+            if (isCurrent()) userStore.updateLikelist([])
+            console.error('加载喜欢列表失败:', error)
+        }),
+        getUserPlaylist({ uid: profile.userId, limit: 50, offset: 0, timestamp: Date.now() }).then(result => {
+            if (isCurrent()) userStore.updateFavoritePlaylistMeta(resolveFavoritePlaylistMeta(result?.playlist, profile.userId))
+        }).catch(error => {
+            if (isCurrent()) userStore.updateFavoritePlaylistMeta(null)
+            console.error('加载喜欢歌单信息失败:', error)
+        }),
+    ])
+    if (!isCurrent()) return null
     scheduleCloudDiskDataPreload(profile)
     return profile
 }
@@ -121,7 +109,8 @@ export async function initializeCurrentAccountSession() {
     }
 
     await clearAccountScopedState({ clearCookies: false, clearSessionCookies: true, clearStores: false })
-    await ensureCsrfCookie()
+    await ensureCsrfCookie(token)
+    if (!isAccountSessionTokenActive(token)) return null
 
     try {
         return await hydrateAccountSession(token)
@@ -140,7 +129,8 @@ export async function applyLoginSession(data) {
     if (!isAccountSessionTokenActive(token)) return null
 
     setCookies(data)
-    await ensureCsrfCookie()
+    await ensureCsrfCookie(token)
+    if (!isAccountSessionTokenActive(token)) return null
 
     try {
         if (!isLogin()) throw new Error('登录失败，未获取到登录凭证')

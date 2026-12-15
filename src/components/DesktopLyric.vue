@@ -235,6 +235,7 @@
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted, nextTick, watchEffect } from 'vue';
+import { normalizePlaybackDuration } from '../utils/player/activationProgress.mjs';
 import { getSongDisplayName } from '../utils/songName';
 import { useStableImageSource } from '../composables/useStableImageSource';
 import { applyCustomFontStyle } from '../utils/setFont';
@@ -323,12 +324,6 @@ let lastAppliedHeight = 0;
 const lineHeightPx = () => Math.round(lyricFontSize.value * 1.4);
 const singleLineBoxHeight = () => Math.max(60, 24 + lineHeightPx()); // 12px 顶/底 padding 合计 24
 const doubleLineBoxHeight = () => 24 + lineHeightPx() * 2;
-
-const normalizeDurationSeconds = value => {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed <= 0) return 0;
-    return parsed > 1000 ? parsed / 1000 : parsed;
-};
 
 // 隐藏测量元素：用于计算自然高度（不受当前height影响）
 let measureEl = null;
@@ -671,7 +666,7 @@ const findNextTimedLineTime = index => {
 };
 
 const getFinalLineFallbackEndTime = (startTime, estimatedDuration) => {
-    const duration = normalizeDurationSeconds(songDuration.value);
+    const duration = songDuration.value;
     if (duration > startTime + MIN_LINE_SCAN_DURATION_SEC) return duration;
 
     const fallbackDuration = clamp(
@@ -967,7 +962,7 @@ const handleLyricUpdate = (event, data) => {
             if (typeof data.playing === 'boolean') {
                 playing.value = data.playing;
             }
-            songDuration.value = normalizeDurationSeconds(data.duration || data.song?.duration);
+            songDuration.value = normalizePlaybackDuration(data.duration || data.song?.duration);
             applyCoverBackdrop(data.coverBackdrop);
             syncPlaybackClock(nextSyncState.progress, { snap: nextSyncState.songChanged });
             const visualProgress = getVisualPlaybackProgress();
@@ -989,7 +984,7 @@ const handleLyricUpdate = (event, data) => {
             }
             currentLyricIndex.value = data.currentIndex;
             progress.value = data.progress;
-            songDuration.value = normalizeDurationSeconds(data.duration || songDuration.value);
+            songDuration.value = normalizePlaybackDuration(data.duration || songDuration.value);
             syncPlaybackClock(data.progress, { snap: isSeekSync || previousLyricIndex !== data.currentIndex });
             const visualProgress = getVisualPlaybackProgress();
             advanceLyricIndexForVisualProgress(visualProgress);

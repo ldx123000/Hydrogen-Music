@@ -2,6 +2,7 @@ import { watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import pinia from '../../store/pinia'
 import { usePlayerStore } from '../../store/playerStore'
+import { isRemoteNativeDurationMismatch, normalizePlaybackDuration, normalizePlaybackNumber } from './activationProgress.mjs'
 
 const playerStore = usePlayerStore(pinia)
 const { currentMusic, playing, progress, time } = storeToRefs(playerStore)
@@ -14,7 +15,6 @@ let tickerInterval = 0
 const subscribers = new Map()
 const DEFAULT_PLAYBACK_TICK_INTERVAL_MS = 1000
 const MIN_PLAYBACK_TICK_INTERVAL_MS = 25
-const REMOTE_DURATION_MISMATCH_TOLERANCE = 0.15
 
 function normalizeInterval(interval) {
     const parsedInterval = Number(interval)
@@ -22,51 +22,31 @@ function normalizeInterval(interval) {
     return Math.max(MIN_PLAYBACK_TICK_INTERVAL_MS, Math.round(parsedInterval))
 }
 
-function getSafeCurrentSeek() {
+export function getSafeCurrentSeek() {
     try {
-        if (currentMusic.value && typeof currentMusic.value.seek === 'function') {
-            const seekValue = currentMusic.value.seek()
-            if (typeof seekValue === 'number' && !Number.isNaN(seekValue)) return seekValue
-        }
-    } catch (_) {}
-
-    const fallbackProgress = Number(progress.value)
-    return Number.isFinite(fallbackProgress) ? fallbackProgress : 0
-}
-
-function getSafeCurrentDuration() {
-    const expectedDuration = Number(currentMusic.value?.__hmExpectedDuration)
-    const safeExpectedDuration = Number.isFinite(expectedDuration) && expectedDuration > 0 ? expectedDuration : 0
-    const fallbackDuration = Number(time.value)
-    const safeFallbackDuration = Number.isFinite(fallbackDuration) && fallbackDuration > 0 ? fallbackDuration : 0
-
-    try {
-        if (currentMusic.value && typeof currentMusic.value.duration === 'function') {
-            const durationValue = currentMusic.value.duration()
-            const safeDurationValue = typeof durationValue === 'number' && !Number.isNaN(durationValue) && durationValue > 0
-                ? durationValue
-                : 0
-            if (currentMusic.value.__hmTrustNativeDuration) return safeDurationValue || safeExpectedDuration || safeFallbackDuration
-            if (safeExpectedDuration > 0 && safeDurationValue > 0) {
-                const lowerBound = safeExpectedDuration * (1 - REMOTE_DURATION_MISMATCH_TOLERANCE)
-                const upperBound = safeExpectedDuration * (1 + REMOTE_DURATION_MISMATCH_TOLERANCE)
-                if (safeDurationValue < lowerBound || safeDurationValue > upperBound) {
-                    return Math.max(safeExpectedDuration, safeFallbackDuration)
-                }
-            }
-            if (safeDurationValue > 0) return Math.max(safeDurationValue, safeFallbackDuration)
-        }
-    } catch (_) {}
-
-    return safeFallbackDuration || safeExpectedDuration
+        const seek = currentMusic.value?.seek?.()
+        if (Number.isFinite(seek)) return seek
+    } catch (error) {
+        console.warn('获取播放进度失败:', error)
+    }
+    return normalizePlaybackNumber(progress.value)
 }
 
 function createSnapshot() {
-    return {
-        seek: getSafeCurrentSeek(),
-        duration: getSafeCurrentDuration(),
-        playing: !!playing.value,
+    const playback = currentMusic.value
+    const expected = normalizePlaybackDuration(playback?.__hmExpectedDuration)
+    const fallback = normalizePlaybackDuration(time.value)
+    let nativeDuration = 0
+    try {
+        nativeDuration = normalizePlaybackDuration(playback?.duration?.())
+    } catch (error) {
+        console.warn('获取播放时长失败:', error)
     }
+    let duration = fallback || expected
+    if (playback?.__hmTrustNativeDuration) duration = nativeDuration || expected || fallback
+    else if (isRemoteNativeDurationMismatch(nativeDuration, expected)) duration = Math.max(expected, fallback)
+    else if (nativeDuration) duration = Math.max(nativeDuration, fallback)
+    return { seek: getSafeCurrentSeek(), duration, nativeDuration, playing: !!playing.value }
 }
 
 function clearTicker() {
@@ -90,9 +70,10 @@ function tick(force = false) {
     if (subscribers.size === 0) return
 
     const now = Date.now()
-    const snapshot = createSnapshot()
+    let snapshot
     subscribers.forEach(subscriber => {
         if (!force && now - subscriber.lastRunAt < subscriber.interval) return
+        snapshot ??= createSnapshot()
         runSubscriber(subscriber, snapshot, now)
     })
 }
@@ -101,7 +82,9 @@ function runSubscriber(subscriber, snapshot = createSnapshot(), now = Date.now()
     subscriber.lastRunAt = now
     try {
         subscriber.callback(snapshot)
-    } catch (_) {}
+    } catch (error) {
+        console.error('播放进度回调失败:', subscriber.id, error)
+    }
 }
 
 function syncTicker() {

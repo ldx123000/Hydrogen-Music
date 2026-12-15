@@ -41,8 +41,7 @@ export function getLyricOffsetSongKey(song) {
     return songId ? `song:${songId}` : ''
 }
 
-function getBaseLyricLineKey(row) {
-    const originalTime = Number(row?.lyricLineOriginalTime ?? row?.time ?? 0)
+function getBaseLyricLineKey(row, originalTime) {
     const timeMs = Math.max(0, Math.round((Number.isFinite(originalTime) ? originalTime : 0) * 1000))
 
     return JSON.stringify([
@@ -53,8 +52,8 @@ function getBaseLyricLineKey(row) {
     ])
 }
 
-function getLineKey(row, seenKeys) {
-    const baseKey = getBaseLyricLineKey(row)
+function getLineKey(row, originalTime, seenKeys) {
+    const baseKey = getBaseLyricLineKey(row, originalTime)
     const count = seenKeys.get(baseKey) || 0
     seenKeys.set(baseKey, count + 1)
     return count === 0 ? baseKey : `${baseKey}#${count}`
@@ -108,33 +107,14 @@ export function applyLyricLineOffsets(timeline, offsetStore, songKey) {
 
     const songOffsets = getSongOffsets(offsetStore, songKey)
     const seenKeys = new Map()
-    const rows = timeline.map(row => {
-        const originalTime = roundSeconds(row?.lyricLineOriginalTime ?? row?.time ?? 0)
-        const keySource = { ...row, time: originalTime, lyricLineOriginalTime: originalTime }
-        const lyricLineKey = getLineKey(keySource, seenKeys)
+    let previousTime = -Infinity
+    return timeline.map(row => {
+        const originalTime = roundSeconds(row.lyricLineOriginalTime ?? row.time)
+        const lyricLineKey = getLineKey(row, originalTime, seenKeys)
         const lyricLineOffsetSec = normalizeLyricLineOffset(songOffsets[lyricLineKey])
-
-        return {
-            ...row,
-            lyricLineOriginalTime: originalTime,
-            lyricLineKey,
-            lyricLineOffsetSec,
-        }
+        const adjusted = row.untimed ? originalTime : Math.max(0, roundSeconds(originalTime - lyricLineOffsetSec))
+        // 逐行调整不能越过上一行，否则二分查找会跳到错误的歌词。
+        previousTime = Math.max(previousTime, adjusted)
+        return { ...row, time: previousTime, lyricLineOriginalTime: originalTime, lyricLineKey, lyricLineOffsetSec }
     })
-
-    const adjustedTimes = rows.map(row => {
-        if (row?.untimed) return row.lyricLineOriginalTime
-        return Math.max(0, roundSeconds(row.lyricLineOriginalTime - row.lyricLineOffsetSec))
-    })
-
-    for (let index = 1; index < adjustedTimes.length; index++) {
-        if (adjustedTimes[index] < adjustedTimes[index - 1]) {
-            adjustedTimes[index] = adjustedTimes[index - 1]
-        }
-    }
-
-    return rows.map((row, index) => ({
-        ...row,
-        time: roundSeconds(adjustedTimes[index]),
-    }))
 }

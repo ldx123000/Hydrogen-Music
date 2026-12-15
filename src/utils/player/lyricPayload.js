@@ -1,3 +1,5 @@
+import { timeTag, timeTagMs, formatTime } from '../../shared/lrc.mjs'
+
 export function createEmptyLyric() {
     return { lrc: { lyric: '' } }
 }
@@ -9,29 +11,6 @@ export function createUnavailableLyric(text = '暂无歌词') {
         hmLyricSource: 'placeholder',
         hmLyricPlaceholder: true,
     }
-}
-
-const regNewLine = /\r?\n/
-const timeTag = /\[(\d{1,3})\s*[:：\.\uFF0E\u3002,，;；/\-_\s]\s*(\d{1,2})(?:\s*[:：\.\uFF0E\u3002,，;；/\-_\s]\s*(\d{1,3}))?\]/g
-const timeTagSingle = /\[(\d{1,3})\s*[:：\.\uFF0E\u3002,，;；/\-_\s]\s*(\d{1,2})(?:\s*[:：\.\uFF0E\u3002,，;；/\-_\s]\s*(\d{1,3}))?\]/
-
-function parseTimeTag(tag) {
-    const match = typeof tag === 'string' ? tag.match(timeTagSingle) : null
-    if (!match) return 0
-
-    const mm = parseInt(match[1] || '0', 10)
-    const ss = parseInt(match[2] || '0', 10)
-    const ms = match[3] ? parseInt((match[3] + '00').slice(0, 3), 10) : 0
-
-    return mm * 60 + ss + ms / 1000
-}
-
-function formatTimeTag(seconds) {
-    const safeSeconds = Number.isFinite(seconds) && seconds >= 0 ? seconds : 0
-    const mm = String(Math.floor(safeSeconds / 60)).padStart(2, '0')
-    const ss = String(Math.floor(safeSeconds % 60)).padStart(2, '0')
-    const mmm = String(Math.round((safeSeconds - Math.floor(safeSeconds)) * 1000)).padStart(3, '0')
-    return `[${mm}:${ss}.${mmm}]`
 }
 
 function looksRomanizedLyric(text) {
@@ -54,7 +33,7 @@ function buildTimedLyricText(preludeLines, rows, field) {
     rows.forEach(row => {
         const text = String(row?.[field] || '').trim()
         if (!text) return
-        output.push(`${formatTimeTag(row.time)}${text}`)
+        output.push(`${formatTime(row.time)}${text}`)
     })
 
     return output.join('\n')
@@ -93,28 +72,19 @@ export function splitCombinedCloudLyricPayload(lyric) {
     let romanizedGroupCount = 0
     let seenTimedLine = false
 
-    for (const [index, rawLine] of originalLyricText.split(regNewLine).entries()) {
-        if (typeof rawLine !== 'string') continue
-
-        const normalizedLine = index === 0 ? rawLine.replace(/^\uFEFF/, '') : rawLine
-        if (!seenTimedLine && !timeTagSingle.test(normalizedLine)) {
-            const text = normalizedLine.trim()
-            if (text) preludeLines.push(text)
+    for (const rawLine of originalLyricText.split(/\r?\n/)) {
+        const tags = [...rawLine.matchAll(timeTag)]
+        if (!tags.length) {
+            if (!seenTimedLine && rawLine.trim()) preludeLines.push(rawLine.trim())
             continue
         }
-
         seenTimedLine = true
-        const tags = Array.from(normalizedLine.matchAll(timeTag))
-        if (!tags.length) continue
-
-        const lyricText = normalizedLine.replace(timeTag, '').trim()
-        if (!lyricText) continue
-
+        const text = rawLine.replace(timeTag, '').trim()
+        if (!text) continue
         for (const tag of tags) {
-            const key = parseTimeTag(tag[0]).toFixed(3)
-            const bucket = groupedRows.get(key) || { time: Number(key), texts: [] }
-            bucket.texts.push(lyricText)
-            groupedRows.set(key, bucket)
+            const time = timeTagMs(tag)
+            if (!groupedRows.has(time)) groupedRows.set(time, { time, texts: [] })
+            groupedRows.get(time).texts.push(text)
         }
     }
 
@@ -123,9 +93,8 @@ export function splitCombinedCloudLyricPayload(lyric) {
     const rows = Array.from(groupedRows.values())
         .sort((left, right) => left.time - right.time)
         .map(row => {
-            const texts = row.texts.filter(Boolean)
+            const { texts } = row
             const nextRow = { time: row.time, lyric: '', tlyric: '', rlyric: '' }
-            if (!texts.length) return nextRow
 
             if (texts.length > 1) duplicatedGroupCount += 1
             if (texts.some(looksRomanizedLyric)) romanizedGroupCount += 1
@@ -194,10 +163,5 @@ export function isPlaceholderLyricPayload(lyric) {
 }
 
 export function hasUsableLyricPayload(lyric) {
-    if (!lyric || typeof lyric !== 'object') return false
-    if (isPlaceholderLyricPayload(lyric)) return false
-    return [lyric.lrc, lyric.tlyric, lyric.romalrc, lyric.yrc, lyric.klyric].some(item => {
-        const text = getLyricText(item).trim()
-        return text.length > 0
-    })
+    return !isPlaceholderLyricPayload(lyric)
 }

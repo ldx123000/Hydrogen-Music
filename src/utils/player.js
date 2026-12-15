@@ -19,17 +19,17 @@ import { getSirenSourceId, getSirenAudioExtension, isSirenSong } from './siren'
 import { syncLyricIndexForSeek } from '../composables/usePlayerRuntime'
 import { getNoCopyrightRecommendedSongId, getRestrictedPlaybackFailureMessage, hasNoCopyrightAlternativeHint } from './restrictedPlaybackAvailability'
 import { schedulePlaylistCacheInvalidation } from './cacheInvalidation'
-import { PLAYBACK_TICK_FAST_INTERVAL_MS, subscribePlaybackTick } from './player/playbackTicker'
+import { getSafeCurrentSeek, PLAYBACK_TICK_FAST_INTERVAL_MS, subscribePlaybackTick } from './player/playbackTicker'
 import { initPlayerExternalBridge as initExternalBridge } from './player/externalBridge'
 import { loadStoredPlaylist, persistPlaylistBeforeExit, saveStoredPlaybackProgress, saveStoredPlaylist } from './player/playlistPersistence'
 import { createNextShuffledCycle, createShuffledList } from './player/queue'
 import { localMusicHandle, normalizeQueueSong, normalizeQueueSongs } from './player/queueSong'
 import { normalizePlaybackSnapshot, restoreQueue, restoreStoredQueue } from './player/queueRestore'
 import { isTogetherSong } from './listenTogether'
-import { getPrefetchedSongAssets, getSongAssetKey, prefetchSongAssets } from './player/assetPrefetch'
+import { getPrefetchedSongAssets, getSongAssetKey, loadLocalSongAssets, prefetchSongAssets } from './player/assetPrefetch'
 import { getLyricWithCloudFallback, isCloudDiskSong, markCloudDiskSong } from './player/lyricFallback'
 import { createDecodedAudioPlayer } from './player/webAudioGapless'
-import { resolveActivatedPlaybackPosition } from './player/activationProgress.mjs'
+import { clampPlaybackProgress, getSongDurationSeconds, normalizeSongDurationSeconds, isRemoteNativeDurationMismatch, normalizePlaybackDuration, normalizePlaybackNumber, resolveActivatedPlaybackPosition } from './player/activationProgress.mjs'
 import { createHifiOutputPlayer } from './player/hifiOutputPlayer'
 import { runIdleTask } from './player/idleTask'
 import { createEmptyLyric, hasUsableLyricPayload } from './player/lyricPayload'
@@ -66,7 +66,7 @@ const GAPLESS_PRELOAD_MAX_AGE_MS = 15 * 60 * 1000
 const GAPLESS_PRELOAD_IDLE_TIMEOUT_MS = 1500
 const GAPLESS_EARLY_START_SECONDS = 0.85
 const GAPLESS_CROSSFADE_MS = 700
-const REMOTE_DURATION_MISMATCH_TOLERANCE = 0.15
+const GAPLESS_MONITOR_WINDOW_SECONDS = GAPLESS_EARLY_START_SECONDS + 1
 const STREAM_RECOVERY_MAX_ATTEMPTS_PER_SOURCE = 2
 const fadeInDurationByHowl = new WeakMap()
 let disposeGaplessTransitionTicker = null
@@ -102,11 +102,6 @@ watch(showSongTranslation, () => {
     updateWindowTitleDock()
 })
 
-function normalizePlaybackNumber(value) {
-    const parsed = Number(value)
-    return Number.isFinite(parsed) ? parsed : 0
-}
-
 function normalizePlaybackVolume(value) {
     const parsed = Number(value)
     if (!Number.isFinite(parsed)) return 0
@@ -126,24 +121,6 @@ watch(volume, (v) => {
   }
 })
 
-function normalizePlaybackDuration(value) {
-    const parsed = normalizePlaybackNumber(value)
-    return parsed > 0 ? parsed : 0
-}
-
-function normalizeSongDurationSeconds(value, options = {}) {
-    const parsed = normalizePlaybackNumber(value)
-    if (parsed <= 0) return 0
-    return options.milliseconds === true || parsed > 1000 ? parsed / 1000 : parsed
-}
-
-function getSongDurationSeconds(song) {
-    if (!song || typeof song !== 'object') return 0
-    const dtDuration = normalizeSongDurationSeconds(song.dt, { milliseconds: true })
-    if (dtDuration > 0) return dtDuration
-    return normalizeSongDurationSeconds(song.duration)
-}
-
 function getPlaybackDurationSeconds(playbackInfo = {}, targetSongId = songId.value) {
     const playbackDuration = normalizeSongDurationSeconds(playbackInfo.duration)
     if (playbackDuration > 0) return playbackDuration
@@ -152,29 +129,13 @@ function getPlaybackDurationSeconds(playbackInfo = {}, targetSongId = songId.val
     return getSongDurationSeconds(currentSong)
 }
 
-function clampPlaybackProgress(value, maxDuration = null) {
-    const parsed = normalizePlaybackNumber(value)
-    if (parsed <= 0) return 0
-
-    const safeMax = normalizePlaybackDuration(maxDuration)
-    return safeMax > 0 ? Math.min(parsed, safeMax) : parsed
-}
-
 function getPlaybackExpectedDurationSeconds(playback, song = getCurrentSong()) {
     const playbackDuration = normalizePlaybackDuration(playback?.__hmExpectedDuration)
     if (playbackDuration > 0) return playbackDuration
     return getSongDurationSeconds(song)
 }
 
-function isRemoteNativeDurationMismatch(nativeDuration, expectedDuration) {
-    if (nativeDuration <= 0 || expectedDuration <= 0) return false
-    const lowerBound = expectedDuration * (1 - REMOTE_DURATION_MISMATCH_TOLERANCE)
-    const upperBound = expectedDuration * (1 + REMOTE_DURATION_MISMATCH_TOLERANCE)
-    return nativeDuration < lowerBound || nativeDuration > upperBound
-}
-
-function getStablePlaybackDuration(playback = getCurrentHowl(), song = getCurrentSong()) {
-    const nativeDuration = normalizePlaybackDuration(playback?.duration?.())
+function getStablePlaybackDuration(playback, song, nativeDuration = normalizePlaybackDuration(playback?.duration?.())) {
     const expectedDuration = getPlaybackExpectedDurationSeconds(playback, song)
 
     if (playback?.__hmTrustNativeDuration) return nativeDuration || expectedDuration
@@ -488,7 +449,7 @@ function scheduleNextSongAssetPrefetch() {
         if (gaplessPlayback.value) clearGaplessPreload()
         return
     }
-    void prefetchSongAssets(nextSong, { quality: quality.value, immediate: true })
+    void prefetchSongAssets(nextSong, { quality: quality.value, coverBlur: playerStore.coverBlur, immediate: true })
     if (gaplessPlayback.value) {
         void preloadGaplessSongPlayback(nextSong, { quality: quality.value })
     }
@@ -538,11 +499,11 @@ async function resolveNoCopyrightRecommendedPlaybackInfo(song, preferredQuality,
     return buildRemotePlaybackInfo(trackInfo, 'netease-recommended')
 }
 
-async function resolveMatchedPlaybackInfo(song, preferredQuality) {
+async function resolveMatchedPlaybackInfo(song, preferredQuality, options) {
     if (!hasNoCopyrightAlternativeHint(song)) return null
     try {
         const trackInfo = await resolveMatchedTrackByQualityPreference(song.id, preferredQuality, {
-            waitForMetadata: false,
+            force: options.force === true,
         })
         return buildRemotePlaybackInfo(trackInfo, 'matched-source')
     } catch (error) {
@@ -556,7 +517,7 @@ async function resolveRestrictedFallbackPlaybackInfo(song, preferredQuality, opt
         resolveNoCopyrightRecommendedPlaybackInfo(song, preferredQuality, options)
             .then(playbackInfo => ({ playbackInfo, error: null }))
             .catch(error => ({ playbackInfo: null, error })),
-        resolveMatchedPlaybackInfo(song, preferredQuality)
+        resolveMatchedPlaybackInfo(song, preferredQuality, options)
             .then(playbackInfo => ({ playbackInfo, error: null }))
             .catch(error => ({ playbackInfo: null, error })),
     ]
@@ -634,7 +595,7 @@ async function resolveSongPlaybackInfo(song, options = {}) {
     const playbackInfo = buildRemotePlaybackInfo(trackInfo, 'netease')
     if (playbackInfo) return playbackInfo
 
-    return resolveMatchedPlaybackInfo(song, preferredQuality)
+    return resolveMatchedPlaybackInfo(song, preferredQuality, options)
 }
 
 function shouldUseHifiOutput(playbackInfo = {}) {
@@ -816,15 +777,6 @@ function applyPrefetchedLyricForSong(song, targetSongId) {
     return true
 }
 
-function applyPrefetchedLocalCoverForSong(song, targetSongId) {
-    if (songId.value !== targetSongId) return false
-    const assets = getPrefetchedSongAssets(song)
-    if (!assets?.localCover) return false
-    localBase64Img.value = assets.localCover
-    try { window.dispatchEvent(new CustomEvent('mediaSession:updateArtwork')) } catch (_) {}
-    return true
-}
-
 function resetCurrentLyricState() {
     lyricLoadToken += 1
     lyric.value = null
@@ -832,26 +784,19 @@ function resetCurrentLyricState() {
     currentLyricIndex.value = -1
 }
 
-function loadLocalCoverForSong(song, targetSongId) {
-    if (applyPrefetchedLocalCoverForSong(song, targetSongId)) return
-
-    windowApi.getLocalMusicImage(song.url).then(base64 => {
-        if (songId.value !== targetSongId) return
-        localBase64Img.value = base64
-        try { window.dispatchEvent(new CustomEvent('mediaSession:updateArtwork')) } catch (_) {}
-    }).catch(() => {
-        if (songId.value === targetSongId) localBase64Img.value = null
-    })
-}
-
-async function loadLocalLyricForSong(song, targetSongId) {
-    if (applyPrefetchedLyricForSong(song, targetSongId)) return true
-
-    const lyricRequest = createLyricLoadRequest(targetSongId)
-    const localLyric = await getLocalLyric(song.url)
-    if (!isActiveLyricLoadRequest(lyricRequest)) return false
-    lyric.value = localLyric || createEmptyLyric()
+async function loadLocalAssetsForSong(song, targetSongId) {
+    const request = createLyricLoadRequest(targetSongId)
+    let result
+    try {
+        result = await loadLocalSongAssets(song)
+    } catch (error) {
+        console.warn('读取本地封面和歌词失败:', error)
+    }
+    if (!isActiveLyricLoadRequest(request)) return false
+    localBase64Img.value = result?.localCover || null
+    lyric.value = result?.lyric || createEmptyLyric()
     restorePlayerLyricAfterSongChange()
+    window.dispatchEvent(new CustomEvent('mediaSession:updateArtwork'))
     return true
 }
 
@@ -920,10 +865,7 @@ function hydrateSongAssets(song, targetSongId, options = {}) {
     if (options.resetLyric !== false) resetCurrentLyricState()
     if (!song) return Promise.resolve(false)
 
-    if (song.type === 'local') {
-        loadLocalCoverForSong(song, targetSongId)
-        return loadLocalLyricForSong(song, targetSongId)
-    }
+    if (song.type === 'local') return loadLocalAssetsForSong(song, targetSongId)
 
     if (isSirenSong(song)) {
         return loadSirenLyricForSong(song, targetSongId, options.lyricUrl)
@@ -1134,7 +1076,9 @@ export function isVideoClosedByUser(songId) {
 
 export function loadLastSong() {
     if (loadLast) {
+        const token = playbackLoadToken
         return loadStoredPlaylist().then(list => {
+            if (!loadLast || token !== playbackLoadToken) return
             if (list) {
                 const localOnly = userStore.localOnlyMode === true
                 const queue = restoreStoredQueue(list, {
@@ -1169,18 +1113,6 @@ export function loadLastSong() {
         })
     }
     return Promise.resolve()
-}
-
-function getSafeCurrentSeek() {
-    try {
-        if (currentMusic.value && typeof currentMusic.value.seek === 'function') {
-            const seekValue = currentMusic.value.seek()
-            if (typeof seekValue === 'number' && !Number.isNaN(seekValue)) return seekValue
-        }
-    } catch (error) {
-        console.warn('获取播放进度失败:', error)
-    }
-    return typeof progress.value === 'number' && !Number.isNaN(progress.value) ? progress.value : 0
 }
 
 function getCurrentPlaybackElapsedSeconds(useDurationFallback = false) {
@@ -1298,10 +1230,12 @@ function stopProgressSampling() {
         disposeProgressTicker()
         disposeProgressTicker = null
     }
-    if (disposeGaplessTransitionTicker) {
-        disposeGaplessTransitionTicker()
-        disposeGaplessTransitionTicker = null
-    }
+    stopGaplessTransitionMonitor()
+}
+
+function stopGaplessTransitionMonitor() {
+    disposeGaplessTransitionTicker?.()
+    disposeGaplessTransitionTicker = null
 }
 
 function stopMusicVideoSampling() {
@@ -1807,13 +1741,14 @@ function maybeStartGaplessNextBeforeEnd(snapshot) {
     }
 }
 
-function startGaplessTransitionMonitor() {
-    if (disposeGaplessTransitionTicker) {
-        disposeGaplessTransitionTicker()
-        disposeGaplessTransitionTicker = null
+// 平时共用进度采样，只在接近交叉淡化点时切换到 25 ms 精度。
+function syncGaplessTransitionMonitor(duration, seek) {
+    const remaining = duration - seek
+    if (!gaplessPlayback.value || playMode.value == 2 || remaining <= 0 || remaining > GAPLESS_MONITOR_WINDOW_SECONDS) {
+        stopGaplessTransitionMonitor()
+        return
     }
-    if (!gaplessPlayback.value || playMode.value == 2) return
-
+    if (disposeGaplessTransitionTicker) return
     disposeGaplessTransitionTicker = subscribePlaybackTick(maybeStartGaplessNextBeforeEnd, {
         id: 'player-gapless-transition',
         interval: 25,
@@ -1886,20 +1821,20 @@ export function startProgress(options = {}) {
     const immediate = options.immediate !== false
     const durationLimit = normalizePlaybackDuration(time.value || getStablePlaybackDuration(currentHowl, getCurrentSong()))
     if (durationLimit > 0) time.value = durationLimit
-    if (immediate) progress.value = clampPlaybackProgress(currentHowl.seek(), durationLimit)
     disposeProgressTicker = subscribePlaybackTick(snapshot => {
         const sampledDuration = normalizePlaybackDuration(snapshot.duration)
-        const stableDuration = getStablePlaybackDuration(currentHowl, getCurrentSong())
+        const stableDuration = getStablePlaybackDuration(currentHowl, getCurrentSong(), snapshot.nativeDuration)
         const snapshotDuration = normalizePlaybackDuration(Math.max(sampledDuration, stableDuration))
         if (snapshotDuration > 0) time.value = snapshotDuration
         progress.value = clampPlaybackProgress(snapshot.seek, snapshotDuration)
+        syncGaplessTransitionMonitor(snapshot.duration, snapshot.seek)
         schedulePlaybackSnapshotPersist()
     }, {
         id: 'player-progress',
         interval: PLAYBACK_TICK_FAST_INTERVAL_MS,
         immediate,
     })
-    startGaplessTransitionMonitor()
+    if (!immediate) syncGaplessTransitionMonitor(durationLimit, progress.value)
 }
 
 function findSongIndexById(id) {
@@ -2159,12 +2094,6 @@ function applyPlaybackInfoToCurrentSong(targetSong, playbackInfo) {
     }
 }
 
-export async function getLocalLyric(filePath) {
-    const lyric = await windowApi.getLocalMusicLyric(filePath)
-    if (lyric && typeof lyric === 'object') return lyric
-    return false
-}
-
 function restorePlayerLyricAfterSongChange() {
     if (widgetState.value || lyricShow.value) return
 
@@ -2400,6 +2329,7 @@ export function pauseMusic() {
     } else if (playing.value && currentHowl && typeof currentHowl.fade === 'function' && typeof currentHowl.once === 'function') {
         currentHowl.fade(volume.value, 0, 200)
         currentHowl.once('fade', () => {
+            if (!isCurrentHowl(currentHowl)) return
             currentHowl.pause?.()
             playing.value = false
             syncExternalPlaybackState()
@@ -2477,6 +2407,7 @@ export function changeProgress(toTime) {
             console.warn('设置播放进度失败:', error)
         }
     }
+    if (disposeProgressTicker) syncGaplessTransitionMonitor(durationLimit, normalizedTime)
     // 静态策略下，仅在显式 seek 时通知一次系统进度
     try {
         window.dispatchEvent(new CustomEvent('mediaSession:seeked', {

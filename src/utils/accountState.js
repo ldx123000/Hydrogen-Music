@@ -1,3 +1,4 @@
+import { clearAccountPlaybackCache } from './player/playbackCache'
 import pinia from '../store/pinia'
 import { useCloudStore } from '../store/cloudStore'
 import { useLibraryStore } from '../store/libraryStore'
@@ -11,20 +12,18 @@ export async function clearAccountScopedState(options = {}) {
         clearLoginCookies()
     }
 
-    if (clearSessionCookies && typeof windowApi !== 'undefined' && typeof windowApi.clearNcmApiCookies == 'function') {
-        try {
-            await windowApi.clearNcmApiCookies()
-        } catch (_) {
-            // ignore session cookie cleanup failures
-        }
+    if (clearStores) {
+        clearAccountPlaybackCache()
+        useUserStore(pinia).resetAccountState()
+        useCloudStore(pinia).resetAccountState()
+        useLibraryStore(pinia).resetAccountState()
     }
 
-    if (!clearStores) return
-
-    const userStore = useUserStore(pinia)
-    const cloudStore = useCloudStore(pinia)
-    const libraryStore = useLibraryStore(pinia)
-    userStore.resetAccountState()
-    cloudStore.resetAccountState()
-    libraryStore.resetAccountState()
+    if (clearSessionCookies && typeof windowApi !== 'undefined' && windowApi.clearNcmApiCookies) {
+        try {
+            await windowApi.clearNcmApiCookies()
+        } catch (error) {
+            console.warn('清理网易云会话失败:', error)
+        }
+    }
 }

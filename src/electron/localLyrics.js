@@ -324,7 +324,7 @@ async function collectEmbeddedLyricCandidates(filePath, options = {}) {
 
     let metadata = null
     try {
-        metadata = await parseMetadata(filePath)
+        metadata = await (options.metadata ?? parseMetadata(filePath))
     } catch (_) {
         metadata = null
     }

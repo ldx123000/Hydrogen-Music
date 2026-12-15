@@ -3,7 +3,7 @@ const appVersion = __APP_VERSION__
 import { computed, ref, onActivated, onBeforeUnmount, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { noticeOpen, dialogOpen } from '@/utils/dialog'
-import { applySettingsSnapshot, initSettings } from '@/utils/initApp'
+import { applySettingsSnapshot } from '@/utils/initApp'
 import { getVipInfo } from '@/api/user'
 import { isLogin } from '@/utils/authority'
 import { useUserStore } from '@/store/userStore'
@@ -239,7 +239,7 @@ watch(
     }
 )
 
-const setAppSettings = () => {
+const saveSettings = () => {
     const settings = {
         music: {
             level: musicLevel.value,
@@ -273,16 +273,9 @@ const setAppSettings = () => {
         },
     }
 
-    const normalizedSettings = normalizeSettings(settings)
-    const snapshot = setCachedSettingsSnapshot(normalizedSettings)
-    windowApi.setSettings(JSON.stringify(normalizedSettings))
-    applySettingsSnapshot(snapshot, { hydrateLocalMusic: false })
-    syncDesktopLyricCustomFont(snapshot?.other?.customFont, snapshot?.other?.customFontLabel)
-    return snapshot
-}
-
-const saveSettings = () => {
-    initSettings({ settings: setAppSettings(), hydrateLocalMusic: true })
+    const snapshot = applySettingsSnapshot(settings, { hydrateLocalMusic: true })
+    windowApi.setSettings(JSON.stringify(snapshot))
+    syncDesktopLyricCustomFont(snapshot.other.customFont, snapshot.other.customFontLabel)
 }
 
 const toggleRememberWindowSize = async () => {

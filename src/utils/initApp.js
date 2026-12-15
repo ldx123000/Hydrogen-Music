@@ -3,10 +3,11 @@ import { useLocalStore } from '../store/localStore'
 import { useUserStore } from '../store/userStore'
 import { storeToRefs } from 'pinia'
 import { getPreferredQuality } from './quality'
+import { localAssets } from './player/playbackCache'
 import { initializeCurrentAccountSession } from './accountSession'
 import { hasStoredBiliSession, migrateLegacyBiliSession } from './biliSession'
 import { migrateLegacyAuthSession } from './authority'
-import { getSettingsSnapshot, setCachedSettingsSnapshot } from './settingsSnapshot'
+import { getCachedSettingsSnapshot, getSettingsSnapshot, setCachedSettingsSnapshot } from './settingsSnapshot'
 import { initPlayerExternalBridge, loadLastSong } from './player/lazy'
 import { applyCustomFontStyle, syncDesktopLyricCustomFont } from './setFont'
 import { resolveSystemFontOptionAsync, resolveSystemFontValueAsync } from './fontResolver'
@@ -23,26 +24,10 @@ const userStore = useUserStore()
 let baseInitPromise = null
 let deferredInitPromise = null
 let deferredInitScheduled = false
-let mediaSessionInitialized = false
-let sirenDurationPreloadScheduled = false
-let lastSongRestoreScheduled = false
-let lastSongRestorePromise = null
-let localMusicModulePromise = null
-let downloadManagerModulePromise = null
 let customFontResolveToken = 0
 
-function loadLocalMusicModule() {
-    if (!localMusicModulePromise) localMusicModulePromise = import('./locaMusic')
-    return localMusicModulePromise
-}
-
-function loadDownloadManagerModule() {
-    if (!downloadManagerModulePromise) downloadManagerModulePromise = import('./downloadManager')
-    return downloadManagerModulePromise
-}
-
 function scanMusicDeferred(options) {
-    void loadLocalMusicModule()
+    void import('./locaMusic')
         .then(({ scanMusic }) => scanMusic(options))
         .catch(error => {
             console.error('本地音乐扫描模块加载失败:', error)
@@ -60,6 +45,7 @@ function applyLocalSettings(settings, { hydrateLocalMusic = false } = {}) {
     const localChanged = previous.length !== localFolder.length || previous.some((dir, i) => dir !== localFolder[i])
 
     // 启动时沿用磁盘缓存。只有已配置的目录被替换或移除，才需要取消旧扫描。
+    if (downloadChanged || localChanged) localAssets.clear()
     if (downloadChanged && localStore.downloadedFolderSettings) {
         localStore.downloadedMusicFolder = null
         localStore.updateLookupIndex('downloaded')
@@ -157,25 +143,9 @@ function applyCustomFontSetting(settings) {
 
             applyCustomFontStyle(resolvedFont, resolvedFontLabel)
             syncDesktopLyricCustomFont(resolvedFont, resolvedFontLabel)
-            persistResolvedCustomFont(settings, resolvedFont, resolvedFontLabel)
+            persistResolvedCustomFont(getCachedSettingsSnapshot(), resolvedFont, resolvedFontLabel)
         })
         .catch(() => {})
-}
-
-export async function initSettings(options = {}) {
-    const settings = options.settings || await getSettingsSnapshot({ forceReload: options.forceReload === true })
-    const shouldHydrateLocalMusic = options.hydrateLocalMusic !== false
-    return applySettingsSnapshot(settings, { hydrateLocalMusic: shouldHydrateLocalMusic })
-}
-
-function restoreLastSongOnce() {
-    if (lastSongRestoreScheduled) return lastSongRestorePromise || Promise.resolve()
-    lastSongRestoreScheduled = true
-    lastSongRestorePromise = loadLastSong().catch(error => {
-        lastSongRestoreScheduled = false
-        console.error('恢复上次播放失败:', error)
-    })
-    return lastSongRestorePromise
 }
 
 function resetStartupPlayerState() {
@@ -187,26 +157,18 @@ function resetStartupPlayerState() {
     }
 }
 
-async function ensureMediaSessionReady() {
-    if (mediaSessionInitialized) return
-
-    try {
-        const { initMediaSession } = await import('./mediaSession')
-        initMediaSession()
-        mediaSessionInitialized = true
-    } catch (_) {}
-}
-
 function scheduleSirenDurationPreload() {
-    if (sirenDurationPreloadScheduled || !userStore.sirenPage) return
-    sirenDurationPreloadScheduled = true
-
+    const enabled = () => userStore.sirenPage && !userStore.localOnlyMode
+    if (!enabled()) return
     idle(async () => {
         try {
+            if (!enabled()) return
             const { useSirenStore } = await import('../store/sirenStore')
             const sirenStore = useSirenStore()
-            await sirenStore.preloadAllDurations()
-        } catch (_) {}
+            await sirenStore.preloadAllDurations(enabled)
+        } catch (error) {
+            console.warn('预加载塞壬时长失败:', error)
+        }
     })
 }
 
@@ -217,10 +179,11 @@ async function runBaseAppInit() {
         userStore.clearBiliAccountState()
     }
 
-    await initPlayerExternalBridge()
-    const { initDownloadManager } = await loadDownloadManagerModule()
-    initDownloadManager()
-    await initSettings({ hydrateLocalMusic: false })
+    const [settings, downloadManager] = await Promise.all([
+        getSettingsSnapshot(), import('./downloadManager'), initPlayerExternalBridge(),
+    ])
+    downloadManager.initDownloadManager()
+    applySettingsSnapshot(settings, { hydrateLocalMusic: false })
     resetStartupPlayerState()
 }
 
@@ -237,8 +200,11 @@ function ensureBaseAppInit() {
 
 async function runDeferredAppInit() {
     await ensureBaseAppInit()
-    const settings = await initSettings({ hydrateLocalMusic: true })
-    const mediaSessionReadyPromise = ensureMediaSessionReady()
+    // 基础阶段已经应用过字体、音质和播放器选项，空闲时只启动目录加载。
+    const settings = getCachedSettingsSnapshot()
+    applyLocalSettings(settings, { hydrateLocalMusic: true })
+    const mediaSessionReadyPromise = import('./mediaSession').then(({ initMediaSession }) => initMediaSession())
+        .catch(error => console.warn('初始化系统媒体控制失败:', error))
 
     if (!userStore.localOnlyMode) {
         try {
@@ -248,10 +214,10 @@ async function runDeferredAppInit() {
         }
     }
 
-    await restoreLastSongOnce()
+    await loadLastSong().catch(error => console.error('恢复上次播放失败:', error))
     if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('listenTogether:startup-ready'))
 
-    if (!userStore.localOnlyMode) scheduleSirenDurationPreload()
+    scheduleSirenDurationPreload()
     await mediaSessionReadyPromise
     return settings
 }

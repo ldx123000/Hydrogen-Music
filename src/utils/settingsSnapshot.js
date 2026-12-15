@@ -1,56 +1,27 @@
 let cachedSettings = null
-let inflightSettingsPromise = null
-
-function cloneSettings(settings) {
-    if (!settings || typeof settings !== 'object') return null
-
-    try {
-        if (typeof structuredClone === 'function') {
-            return structuredClone(settings)
-        }
-    } catch (_) {}
-
-    try {
-        return JSON.parse(JSON.stringify(settings))
-    } catch (_) {
-        return settings
-    }
-}
+let pendingRead = null
 
 export function getCachedSettingsSnapshot() {
-    return cloneSettings(cachedSettings)
+    return structuredClone(cachedSettings)
 }
 
 export function setCachedSettingsSnapshot(settings) {
-    cachedSettings = cloneSettings(settings)
+    pendingRead = null
+    cachedSettings = structuredClone(settings)
     return getCachedSettingsSnapshot()
 }
 
-export function clearCachedSettingsSnapshot() {
-    cachedSettings = null
-    inflightSettingsPromise = null
-}
-
-export async function getSettingsSnapshot(options = {}) {
-    const forceReload = options.forceReload === true
-
-    if (!forceReload && cachedSettings) {
-        return getCachedSettingsSnapshot()
-    }
-
-    if (!forceReload && inflightSettingsPromise) {
-        return inflightSettingsPromise
-    }
-
-    inflightSettingsPromise = Promise.resolve()
-        .then(() => windowApi.getSettings())
-        .then(settings => {
-            cachedSettings = cloneSettings(settings)
-            return getCachedSettingsSnapshot()
+export async function getSettingsSnapshot() {
+    if (cachedSettings) return getCachedSettingsSnapshot()
+    if (!pendingRead) {
+        const request = windowApi.getSettings().then(settings => {
+            // 读取期间用户可能已经保存了新设置。
+            if (pendingRead === request) cachedSettings = settings
+        }).finally(() => {
+            if (pendingRead === request) pendingRead = null
         })
-        .finally(() => {
-            inflightSettingsPromise = null
-        })
-
-    return inflightSettingsPromise
+        pendingRead = request
+    }
+    await pendingRead
+    return getCachedSettingsSnapshot()
 }

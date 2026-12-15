@@ -193,6 +193,7 @@ for (const [platform, directory, defaultVolume] of [['桌面端', '.', 0.3], ['A
       const playlists = []
       const progress = []
       globalThis.windowApi = {
+        getLocalSongAssets: async () => null,
         saveLastPlaylist: data => playlists.push(JSON.parse(data)),
         saveLastPlaybackProgress: data => progress.push(data),
       }
@@ -224,13 +225,18 @@ for (const [platform, directory, defaultVolume] of [['桌面端', '.', 0.3], ['A
           { id: 1, type: 'local', url: '/a.wav' },
           { id: 2, type: 'local', url: '/b.wav' },
         ]
+        const read = Promise.withResolvers()
+        windowApi.getLastPlaylist = () => read.promise
+        const startup = api.loadLastSong()
         const urls = ['file:///a.wav', 'file:///b.wav', '']
         windowApi.toFileUrl = () => urls.shift()
         const requests = [1, 2, 1].map(id => {
           api.setId(id, id - 1)
           return api.getSongUrl(id, id - 1, true, true)
         })
-        await Promise.all(requests)
+        read.resolve({ songList: [{ id: 3, type: 'local', url: '/old.wav' }], songId: 3, currentIndex: 0 })
+        await Promise.all([...requests, startup])
+        assert.equal(player.songList.length, 2)
         assert.equal(urls.length, 0)
         assert.equal(player.currentMusic, null)
         assert.equal(player.songId, 1)

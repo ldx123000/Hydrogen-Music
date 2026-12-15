@@ -1,3 +1,4 @@
+import { localAssets } from './player/playbackCache'
 import pinia from '../store/pinia'
 import { useLocalStore } from '../store/localStore'
 import { noticeOpen } from './dialog'
@@ -14,6 +15,7 @@ function applyScan(_event, data) {
         return
     }
 
+    localAssets.clear()
     const { lookupIndex, classify } = buildLocalLibraryIndex(type, localFilesMetadata)
     if (type === 'local') {
         localStore.localMusicFolder = dirTree
