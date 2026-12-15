@@ -1,114 +1,36 @@
 const VERIFY_CACHE_TTL_MS = 900
-
-const cachedVerifyResults = new Map()
-const inflightVerifyRequests = new Map()
-const verifyRequestGenerations = new Map()
-
-function normalizeSongId(songId) {
-    if (songId === null || songId === undefined) return ''
-    return String(songId).trim()
-}
-
-function cloneLookupResult(result) {
-    if (result === null || result === undefined) return result
-    if (typeof result !== 'object') return result
-
-    try {
-        if (typeof structuredClone === 'function') {
-            return structuredClone(result)
-        }
-    } catch (_) {}
-
-    try {
-        return JSON.parse(JSON.stringify(result))
-    } catch (_) {
-        return result
-    }
-}
-
-function getVerifyGeneration(songId) {
-    return verifyRequestGenerations.get(songId) || 0
-}
-
-function readCachedVerifyResult(songId) {
-    const entry = cachedVerifyResults.get(songId)
-    if (!entry) return { hit: false, value: false }
-
-    if (entry.expiresAt <= Date.now()) {
-        cachedVerifyResults.delete(songId)
-        return { hit: false, value: false }
-    }
-
-    return {
-        hit: true,
-        value: cloneLookupResult(entry.value),
-    }
-}
-
-function writeCachedVerifyResult(songId, result, cacheMs) {
-    if (!(cacheMs > 0)) {
-        cachedVerifyResults.delete(songId)
-        return
-    }
-
-    cachedVerifyResults.set(songId, {
-        expiresAt: Date.now() + cacheMs,
-        value: cloneLookupResult(result),
-    })
-}
+const lookups = new Map()
 
 export function invalidateStoredMusicVideoVerifyCache(songId) {
-    const normalizedSongId = normalizeSongId(songId)
-
-    if (!normalizedSongId) {
-        const knownSongIds = new Set([
-            ...cachedVerifyResults.keys(),
-            ...inflightVerifyRequests.keys(),
-            ...verifyRequestGenerations.keys(),
-        ])
-        knownSongIds.forEach(id => {
-            verifyRequestGenerations.set(id, getVerifyGeneration(id) + 1)
-        })
-        cachedVerifyResults.clear()
-        inflightVerifyRequests.clear()
-        return
-    }
-
-    verifyRequestGenerations.set(normalizedSongId, getVerifyGeneration(normalizedSongId) + 1)
-    cachedVerifyResults.delete(normalizedSongId)
-    inflightVerifyRequests.delete(normalizedSongId)
+    const id = String(songId ?? '').trim()
+    if (id) lookups.delete(id)
+    else lookups.clear()
 }
 
-export async function verifyStoredMusicVideo(songId, options = {}) {
-    const normalizedSongId = normalizeSongId(songId)
-    if (!normalizedSongId) return false
+export async function verifyStoredMusicVideo(songId, { forceRefresh = false, cacheMs = VERIFY_CACHE_TTL_MS } = {}) {
+    const id = String(songId ?? '').trim()
+    if (!id) return false
 
-    const forceRefresh = options.forceRefresh === true
-    const cacheMs = typeof options.cacheMs === 'number' ? options.cacheMs : VERIFY_CACHE_TTL_MS
-
-    if (!forceRefresh) {
-        const cached = readCachedVerifyResult(normalizedSongId)
-        if (cached.hit) return cached.value
-
-        const inflightRequest = inflightVerifyRequests.get(normalizedSongId)
-        if (inflightRequest) return inflightRequest
+    // 播放器和视频面板经常同时查询同一首歌。只保留本次请求及其短期结果。
+    const now = Date.now()
+    for (const [key, entry] of lookups) {
+        if (entry.expiresAt <= now) lookups.delete(key)
     }
-
-    const requestGeneration = getVerifyGeneration(normalizedSongId)
-    const verifyPromise = Promise.resolve()
-        .then(() => windowApi.musicVideoIsExists({ id: songId, method: 'verify' }))
-        .then(result => {
-            if (requestGeneration === getVerifyGeneration(normalizedSongId)) {
-                writeCachedVerifyResult(normalizedSongId, result, cacheMs)
-            }
-            return cloneLookupResult(result)
-        })
-        .finally(() => {
-            if (inflightVerifyRequests.get(normalizedSongId) === verifyPromise) {
-                inflightVerifyRequests.delete(normalizedSongId)
-            }
-        })
-
-    inflightVerifyRequests.set(normalizedSongId, verifyPromise)
-    return verifyPromise
+    let entry = lookups.get(id)
+    if (!entry || forceRefresh) {
+        entry = {
+            expiresAt: Infinity,
+            request: windowApi.musicVideoIsExists({ id: songId, method: 'verify' }),
+        }
+        lookups.set(id, entry)
+        try {
+            const result = await entry.request
+            entry.expiresAt = Date.now() + cacheMs
+            return structuredClone(result)
+        } catch (error) {
+            if (lookups.get(id) === entry) lookups.delete(id)
+            throw error
+        }
+    }
+    return structuredClone(await entry.request)
 }

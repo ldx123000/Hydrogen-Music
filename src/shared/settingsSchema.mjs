@@ -1,8 +1,8 @@
-const settingsDefaults = require('./settingsDefaults.json')
+import settingsDefaults from './settingsDefaults.json' with { type: 'json' }
 
-const DEFAULT_MUSIC_LEVEL = settingsDefaults.defaultMusicLevel
+export const DEFAULT_MUSIC_LEVEL = settingsDefaults.defaultMusicLevel
 
-const MUSIC_LEVEL_OPTIONS = Object.freeze(settingsDefaults.musicLevelOptions.map(option => Object.freeze({ ...option })))
+export const MUSIC_LEVEL_OPTIONS = Object.freeze(settingsDefaults.musicLevelOptions.map(option => Object.freeze({ ...option })))
 
 const AVAILABLE_MUSIC_LEVELS = new Set(MUSIC_LEVEL_OPTIONS.map(option => option.value))
 const AVAILABLE_LOCAL_HIFI_OUTPUT_MODES = new Set(['shared', 'exclusive'])
@@ -11,28 +11,27 @@ const LEGACY_LOCAL_HIFI_OUTPUT_MODE_MAP = Object.freeze({
     'wasapi-shared': 'shared',
     'wasapi-exclusive': 'exclusive',
 })
-
 const DEFAULT_SETTINGS = Object.freeze(clonePlain(settingsDefaults.defaultSettings))
 
 function clonePlain(value) {
     return JSON.parse(JSON.stringify(value))
 }
 
-function getDefaultSettings() {
+export function getDefaultSettings() {
     return clonePlain(DEFAULT_SETTINGS)
 }
 
-function normalizeSearchAssistLimit(value) {
+export function normalizeSearchAssistLimit(value) {
     const num = Number.parseInt(value, 10)
     if (!Number.isFinite(num)) return DEFAULT_SETTINGS.music.searchAssistLimit
     return Math.max(1, num)
 }
 
-function normalizeMusicLevel(level) {
+export function normalizeMusicLevel(level) {
     return AVAILABLE_MUSIC_LEVELS.has(level) ? level : DEFAULT_MUSIC_LEVEL
 }
 
-function normalizeLocalHifiOutputMode(mode) {
+export function normalizeLocalHifiOutputMode(mode) {
     const value = typeof mode === 'string' ? mode.trim() : ''
     const migratedValue = LEGACY_LOCAL_HIFI_OUTPUT_MODE_MAP[value] || value
     return AVAILABLE_LOCAL_HIFI_OUTPUT_MODES.has(migratedValue) ? migratedValue : DEFAULT_SETTINGS.music.localHifiOutputMode
@@ -59,7 +58,7 @@ function normalizeOptionalPathText(value) {
     return trimmedValue || null
 }
 
-function normalizeMusicSettings(music = {}) {
+export function normalizeMusicSettings(music = {}) {
     const normalized = { ...music }
     normalized.searchAssistLimit = normalizeSearchAssistLimit(normalized.searchAssistLimit)
     normalized.level = normalizeMusicLevel(normalized.level)
@@ -83,7 +82,7 @@ function normalizeOtherSettings(other = {}) {
     return normalized
 }
 
-function normalizeSettings(settings = {}) {
+export function normalizeSettings(settings = {}) {
     const defaults = getDefaultSettings()
     const source = settings && typeof settings === 'object' ? settings : {}
     const normalized = {
@@ -112,7 +111,7 @@ function normalizeSettings(settings = {}) {
     return normalized
 }
 
-module.exports = {
+export default {
     DEFAULT_MUSIC_LEVEL,
     MUSIC_LEVEL_OPTIONS,
     getDefaultSettings,

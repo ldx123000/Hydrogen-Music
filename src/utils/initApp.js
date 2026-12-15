@@ -54,45 +54,32 @@ const idle = typeof window !== 'undefined' && typeof window.requestIdleCallback 
     : callback => setTimeout(() => callback({ didTimeout: false, timeRemaining: () => 0 }), 500)
 
 function applyLocalSettings(settings, { hydrateLocalMusic = false } = {}) {
-    const nextDownloadFolder = settings?.local?.downloadFolder || null
-    const nextLocalFolders = Array.isArray(settings?.local?.localFolder) ? settings.local.localFolder : []
+    const { downloadFolder, localFolder } = settings.local
+    const previous = localStore.localFolderSettings
+    const downloadChanged = localStore.downloadedFolderSettings !== downloadFolder
+    const localChanged = previous.length !== localFolder.length || previous.some((dir, i) => dir !== localFolder[i])
 
-    localStore.downloadedFolderSettings = nextDownloadFolder
-    localStore.localFolderSettings = nextLocalFolders
-    localStore.quitApp = settings?.other?.quitApp
-
-    if (!nextDownloadFolder && localStore.downloadedMusicFolder) {
+    // 启动时沿用磁盘缓存。只有已配置的目录被替换或移除，才需要取消旧扫描。
+    if (downloadChanged && localStore.downloadedFolderSettings) {
         localStore.downloadedMusicFolder = null
-        localStore.downloadedFiles = null
-        localStore.lookupIndex = {
-            ...localStore.lookupIndex,
-            downloadedFoldersByName: {},
-            songSearchByScope: {
-                ...localStore.lookupIndex.songSearchByScope,
-                downloaded: {},
-            },
-        }
+        localStore.updateLookupIndex('downloaded')
         windowApi.clearLocalMusicData('downloaded')
-    } else if (hydrateLocalMusic && nextDownloadFolder && !localStore.downloadedMusicFolder) {
+    }
+    if (localChanged && previous.length) {
+        localStore.localMusicFolder = null
+        localStore.localMusicClassify = null
+        localStore.updateLookupIndex('local')
+        windowApi.clearLocalMusicData('local')
+    }
+    localStore.downloadedFolderSettings = downloadFolder
+    localStore.localFolderSettings = localFolder
+    localStore.quitApp = settings.other.quitApp
+
+    if (!hydrateLocalMusic) return
+    if (downloadFolder && !localStore.downloadedMusicFolder) {
         scanMusicDeferred({ type: 'downloaded', refresh: false })
     }
-
-    if (nextLocalFolders.length === 0 && localStore.localMusicFolder) {
-        localStore.localMusicFolder = null
-        localStore.localMusicList = null
-        localStore.localMusicClassify = null
-        localStore.lookupIndex = {
-            ...localStore.lookupIndex,
-            localFoldersByName: {},
-            albumsById: {},
-            artistsById: {},
-            songSearchByScope: {
-                ...localStore.lookupIndex.songSearchByScope,
-                local: {},
-            },
-        }
-        windowApi.clearLocalMusicData('local')
-    } else if (hydrateLocalMusic && nextLocalFolders.length !== 0 && !localStore.localMusicFolder) {
+    if (localFolder.length && !localStore.localMusicFolder) {
         scanMusicDeferred({ type: 'local', refresh: false })
     }
 }

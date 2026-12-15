@@ -66,3 +66,17 @@ test('a lyricist credit is not a lyric', async t => {
   await fs.writeFile(song, m4aWithTag('LYRICIST', 1, Buffer.from('作词人')))
   assert.equal(await loadLocalLyricPayload(song), false)
 })
+
+test('时间轴侧车直接返回，纯文本仍让位于带时间轴的内嵌歌词', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hydrogen-timed-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const song = path.join(dir, 'test.mp3')
+  const sidecar = path.join(dir, 'test.lrc')
+  const parseMetadata = t.mock.fn(async () => ({ common: { lyrics: '[00:02.00]内嵌' } }))
+  await fs.writeFile(sidecar, '[00:01.00]外置')
+  assert.equal((await loadLocalLyricPayload(song, { parseMetadata })).lrc.lyric, '[00:01.00]外置')
+  assert.equal(parseMetadata.mock.callCount(), 0)
+  await fs.writeFile(sidecar, '纯文本')
+  assert.equal((await loadLocalLyricPayload(song, { parseMetadata })).lrc.lyric, '[00:02.00]内嵌')
+  assert.equal(parseMetadata.mock.callCount(), 1)
+})

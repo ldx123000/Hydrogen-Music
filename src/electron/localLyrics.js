@@ -373,8 +373,12 @@ async function loadLocalLyricPayload(filePath, options = {}) {
     if (!filePath || typeof filePath !== 'string') return false
 
     const sidecarCandidates = await collectSidecarLyricCandidates(filePath, options)
-    const embeddedCandidates = await collectEmbeddedLyricCandidates(filePath, options)
-    const selected = selectBestLyricCandidate([...sidecarCandidates, ...embeddedCandidates])
+    let selected = selectBestLyricCandidate(sidecarCandidates)
+    // 带时间轴的外置歌词优先级最高，此时无需再打开音频解析标签。
+    if (!selected?.timed) {
+        const embedded = await collectEmbeddedLyricCandidates(filePath, options)
+        selected = selectBestLyricCandidate([...sidecarCandidates, ...embedded])
+    }
 
     if (!selected || !selected.text) return false
 

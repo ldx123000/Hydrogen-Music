@@ -1,15 +1,15 @@
 import axios from "axios";
+import { mergeCookieStrings, parseCookieString } from '../shared/cookies.mjs'
+import { createNcmAdapter } from '../shared/ncmAdapter.mjs'
 import { getCookie, isLogin } from '../utils/authority'
 import pinia from "../store/pinia";
 import { useLibraryStore } from '../store/libraryStore'
 import { useUserStore } from '../store/userStore'
 import { clearAccountScopedState } from './accountState'
-
-const libraryStore = useLibraryStore(pinia)
-
-import { noticeOpen } from "./dialog";
+import { noticeOpen } from './dialog'
 
 const request = axios.create({
+  adapter: createNcmAdapter(axios),
   baseURL: 'http://localhost:36530',
   withCredentials: true,
   timeout: 10000,
@@ -17,9 +17,6 @@ const request = axios.create({
 const AUTH_COOKIE_KEYS = ['MUSIC_U', 'MUSIC_A_T', 'MUSIC_R_T', '__csrf']
 const NCM_API_READY_TIMEOUT_MS = 10000
 let ncmApiReadyPromise = null
-const defaultAdapter = typeof axios.getAdapter === 'function'
-  ? axios.getAdapter(axios.defaults.adapter)
-  : null
 
 function waitWithTimeout(promise, timeoutMs) {
   return new Promise((resolve, reject) => {
@@ -48,13 +45,7 @@ function ensureNcmApiReady() {
   }
 
   ncmApiReadyPromise = waitWithTimeout(windowApi.whenNcmApiReady(), NCM_API_READY_TIMEOUT_MS)
-    .then((payload) => {
-      const readyState = payload && typeof payload === 'object' ? payload : { ready: true }
-      if (!readyState.ready) {
-        ncmApiReadyPromise = null
-      }
-      return readyState
-    })
+    .then(payload => payload && typeof payload === 'object' ? payload : { ready: true })
     .catch((error) => ({
       ready: false,
       error: error && error.message ? error.message : 'ncm-api-ready-failed',
@@ -69,44 +60,6 @@ function ensureNcmApiReady() {
   return ncmApiReadyPromise
 }
 
-function normalizeCookieString(cookieString) {
-  return String(cookieString || '').trim()
-}
-
-function parseCookieString(cookieString) {
-  const cookieMap = new Map()
-  const cookieText = normalizeCookieString(cookieString)
-  if (!cookieText) return cookieMap
-
-  cookieText.split(';').forEach((segment) => {
-    const cookiePart = String(segment || '').trim()
-    if (!cookiePart) return
-
-    const separatorIndex = cookiePart.indexOf('=')
-    if (separatorIndex <= 0) return
-
-    const name = cookiePart.slice(0, separatorIndex).trim()
-    const value = cookiePart.slice(separatorIndex + 1).trim()
-    if (!name || !value) return
-    cookieMap.set(name, value)
-  })
-
-  return cookieMap
-}
-
-function mergeCookieStrings(...cookieStrings) {
-  const mergedCookieMap = new Map()
-
-  cookieStrings.forEach((cookieString) => {
-    parseCookieString(cookieString).forEach((value, key) => {
-      mergedCookieMap.set(key, value)
-    })
-  })
-
-  if (mergedCookieMap.size == 0) return ''
-  return Array.from(mergedCookieMap.entries()).map(([key, value]) => `${key}=${value}`).join('; ')
-}
-
 function buildAuthCookieString() {
   return AUTH_COOKIE_KEYS
     .map((key) => {
@@ -116,122 +69,6 @@ function buildAuthCookieString() {
     .filter(Boolean)
     .join('; ')
 }
-
-function buildAbsoluteUrl(baseURL, requestUrl) {
-  if (!requestUrl) return ''
-  try {
-    return new URL(requestUrl, baseURL || undefined).toString()
-  } catch (_) {
-    return String(requestUrl || '')
-  }
-}
-
-function normalizeHeaders(headers) {
-  try {
-    if (axios.AxiosHeaders && typeof axios.AxiosHeaders.from === 'function') {
-      return axios.AxiosHeaders.from(headers || {}).toJSON()
-    }
-  } catch (_) { }
-
-  if (!headers || typeof headers !== 'object') return {}
-  return { ...headers }
-}
-
-function isFormDataPayload(data) {
-  return typeof FormData !== 'undefined' && data instanceof FormData
-}
-
-async function serializeRequestData(data) {
-  if (!isFormDataPayload(data)) return data
-
-  const entries = []
-  for (const [name, value] of data.entries()) {
-    if (typeof Blob !== 'undefined' && value instanceof Blob) {
-      entries.push({
-        name,
-        kind: 'blob',
-        value,
-        filename: typeof value.name === 'string' && value.name ? value.name : undefined,
-      })
-      continue
-    }
-
-    entries.push({
-      name,
-      kind: 'text',
-      value: String(value),
-    })
-  }
-
-  return {
-    __hmType: 'form-data',
-    entries,
-  }
-}
-
-export function invalidateNcmApiCookieCache() {
-  // 保留导出，兼容现有调用点；主进程请求链不再依赖渲染层缓存的原始 NCM Cookie。
-}
-
-async function ncmIpcAdapter(config) {
-  if (isFormDataPayload(config.data) && defaultAdapter) {
-    return defaultAdapter(config)
-  }
-
-  if (typeof windowApi === 'undefined' || typeof windowApi.requestNcmApi !== 'function') {
-    if (!defaultAdapter) {
-      throw new Error('NCM request adapter unavailable')
-    }
-    return defaultAdapter(config)
-  }
-
-  try {
-    const serializedData = await serializeRequestData(config.data)
-    const response = await windowApi.requestNcmApi({
-      url: buildAbsoluteUrl(config.baseURL, config.url),
-      method: String(config.method || 'get').toLowerCase(),
-      params: config.params || {},
-      data: serializedData,
-      headers: normalizeHeaders(config.headers),
-      timeout: config.timeout,
-      responseType: config.responseType,
-    })
-
-    const axiosResponse = {
-      data: response?.data,
-      status: Number(response?.status) || 500,
-      statusText: response?.statusText || '',
-      headers: response?.headers || {},
-      config,
-      request: null,
-    }
-
-    const validateStatus = config.validateStatus || (status => status >= 200 && status < 300)
-    if (!validateStatus(axiosResponse.status)) {
-      const errorCode = axiosResponse.status >= 500 ? axios.AxiosError.ERR_BAD_RESPONSE : axios.AxiosError.ERR_BAD_REQUEST
-      throw new axios.AxiosError(
-        `Request failed with status code ${axiosResponse.status}`,
-        errorCode,
-        config,
-        null,
-        axiosResponse
-      )
-    }
-
-    return axiosResponse
-  } catch (error) {
-    if (error instanceof axios.AxiosError) throw error
-    throw new axios.AxiosError(
-      error && error.message ? error.message : 'ncm-api-request-failed',
-      axios.AxiosError.ERR_NETWORK,
-      config,
-      null,
-      error && error.response ? error.response : null
-    )
-  }
-}
-
-request.defaults.adapter = ncmIpcAdapter
 
 // 防抖：避免同一时间多次触发自动退出
 let autoLoggingOut = false;
@@ -268,8 +105,8 @@ request.interceptors.request.use(async function (config) {
     const mergedCookieString = mergeCookieStrings(authCookieString, config.params.cookie)
     if (mergedCookieString) config.params.cookie = mergedCookieString
   }
-  if (libraryStore.needTimestamp.indexOf(config.url) != -1) {
-    config.params.timestamp = new Date().getTime()
+  if (useLibraryStore(pinia).needTimestamp.includes(config.url)) {
+    config.params.timestamp = Date.now()
   }
 
   // 在发送请求之前做些什么

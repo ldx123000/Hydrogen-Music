@@ -803,8 +803,7 @@ async function observePlaybackProperties(session) {
 
 async function startMpvSession(request = {}) {
     const normalizeAllowedMediaPath = moduleState.normalizeAllowedMediaPath
-    const localPath = normalizeAllowedMediaPath?.(request.filePath)
-    const playbackSource = localPath
+    const playbackSource = await normalizeAllowedMediaPath(request.filePath)
     if (!playbackSource) {
         return { ok: false, code: 'invalid-local-playback-source', message: 'HiFi 输出仅支持本地音乐文件' }
     }

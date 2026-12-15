@@ -12,6 +12,34 @@ function isHttpUrl(urlObj) {
     return !!(urlObj && (urlObj.protocol === 'https:' || urlObj.protocol === 'http:'))
 }
 
+function isPrivateNetworkHost(hostname) {
+    const normalizedHost = String(hostname || '')
+        .trim()
+        .toLowerCase()
+        .replace(/\.$/, '')
+        .replace(/^\[|\]$/g, '')
+
+    if (!normalizedHost) return true
+    if (normalizedHost === 'localhost' || normalizedHost.endsWith('.localhost') || normalizedHost.endsWith('.local')) return true
+    if (normalizedHost.includes(':')) return true
+    if (!normalizedHost.includes('.')) return true
+
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(normalizedHost)) return false
+
+    const octets = normalizedHost.split('.').map(part => Number.parseInt(part, 10))
+    if (octets.length !== 4 || octets.some(octet => !Number.isInteger(octet) || octet < 0 || octet > 255)) return true
+
+    const [first, second] = octets
+    if (first === 0 || first === 10 || first === 127) return true
+    if (first === 169 && second === 254) return true
+    if (first === 172 && second >= 16 && second <= 31) return true
+    if (first === 192 && second === 168) return true
+    if (first === 100 && second >= 64 && second <= 127) return true
+    if (first === 198 && (second === 18 || second === 19)) return true
+    if (first >= 224) return true
+    return false
+}
+
 function normalizeHttpMethod(value) {
     const method = String(value || 'get').trim().toLowerCase()
     return ['get', 'post'].includes(method) ? method : null
@@ -31,40 +59,6 @@ function normalizePlainObject(value) {
 function normalizeResponseType(value) {
     const normalized = String(value || '').trim().toLowerCase()
     return normalized === 'text' ? 'text' : 'json'
-}
-
-function parseCookieString(cookieString) {
-    const cookieMap = new Map()
-    const cookieText = String(cookieString || '').trim()
-    if (!cookieText) return cookieMap
-
-    cookieText.split(';').forEach(segment => {
-        const cookiePart = String(segment || '').trim()
-        if (!cookiePart) return
-
-        const separatorIndex = cookiePart.indexOf('=')
-        if (separatorIndex <= 0) return
-
-        const name = cookiePart.slice(0, separatorIndex).trim()
-        const value = cookiePart.slice(separatorIndex + 1).trim()
-        if (!name || !value) return
-        cookieMap.set(name, value)
-    })
-
-    return cookieMap
-}
-
-function mergeCookieStrings(...cookieStrings) {
-    const mergedCookieMap = new Map()
-
-    cookieStrings.forEach(cookieString => {
-        parseCookieString(cookieString).forEach((value, key) => {
-            mergedCookieMap.set(key, value)
-        })
-    })
-
-    if (mergedCookieMap.size === 0) return ''
-    return Array.from(mergedCookieMap.entries()).map(([key, value]) => `${key}=${value}`).join('; ')
 }
 
 function isPathInsideDirectory(directoryPath, targetPath) {
@@ -115,13 +109,12 @@ module.exports = {
     getImageMime,
     getImageMimeByPath,
     isHttpUrl,
+    isPrivateNetworkHost,
     isPathInsideDirectory,
-    mergeCookieStrings,
     normalizeHttpMethod,
     normalizePlainObject,
     normalizeResponseType,
     normalizeTimeout,
-    parseCookieString,
     parseUrlSafely,
     sanitizePathToken,
 }

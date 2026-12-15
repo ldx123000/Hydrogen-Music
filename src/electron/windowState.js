@@ -1,4 +1,4 @@
-const { getDefaultSettings } = require('../shared/settingsSchema.cjs')
+const { getDefaultSettings } = require('../shared/settingsSchema.mjs')
 
 const MIN_WIDTH = 1080
 const MIN_HEIGHT = 672

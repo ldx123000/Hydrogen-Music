@@ -20,10 +20,8 @@ export const useLocalStore = defineStore('localStore', {
             downloadList: [],
             downloadedFolderSettings: null,
             downloadedMusicFolder: null,
-            downloadedFiles: null,
             localFolderSettings: [],
             localMusicFolder: null,
-            localMusicList: null,
             localMusicClassify: null,
 
             currentSelectedFile: {name: null},
@@ -39,55 +37,20 @@ export const useLocalStore = defineStore('localStore', {
         }
     },
     actions: {
-        //对象数组去重(根据batch参数去重)
-        removedup(arr, batch) {
-            if (!Array.isArray(arr)) {
-              return arr;
-            }
-            if (arr.length == 0) {
-              return [];
-            }
-            let obj = {};
-            let uniqueArr = arr.reduce(function (total, item) {
-              obj[item[batch]] ? '' : (obj[item[batch]] = true && total.push(item));
-              return total;
-            }, []);
-            return uniqueArr;
-        },
         updateDownloadList(list) {
             if(!this.downloadedFolderSettings) {noticeOpen("请先在设置中设置下载目录", 2);return}
-            this.downloadList = this.downloadList.concat(list)
-            this.downloadList = this.removedup(this.downloadList, 'id')
+            const ids = new Set()
+            this.downloadList = this.downloadList.concat(list).filter(song => {
+                const id = String(song.id)
+                if (ids.has(id)) return false
+                ids.add(id)
+                return true
+            })
             if(!this.isDownloading && this.isFirstDownload) {
                 windowApi.startDownload()
                 this.isFirstDownload = false
             }
             noticeOpen('已添加到下载列表', 2)
-        },
-        getSongs(arr) {
-            arr.forEach(song => {
-              if(song.children) this.getSongs(song.children)
-              else {
-                this.currentSelectedSongs.push(song)
-              }
-            })
-        },
-        getFolderSongs(arr, folderName) {
-            arr.forEach(item => {
-              if(item.name == folderName) {
-                this.currentSelectedInfo = {
-                    name: item.name,
-                    dirPath: item.dirPath
-                }
-                this.currentSelectedSongs = []
-                this.getSongs(item.children)
-                return
-              } else if(item.children) this.getFolderSongs(item.children, folderName)
-        
-            });
-        },
-        async getImgBase64(fileUrl) {
-            return await windowApi.getLocalMusicImage(fileUrl)
         },
         updateLookupIndex(type, indexData = {}) {
             const nextLookupIndex = {
@@ -139,36 +102,19 @@ export const useLocalStore = defineStore('localStore', {
                 }
                 this.currentSelectedSongs = Array.isArray(folderEntry?.songs) ? folderEntry.songs : []
             }
-            if(type == 'localAlbum') {
-                const albumEntry = this.lookupIndex.albumsById?.[String(id)] || null
-                this.currentSelectedInfo = {
-                    id: albumEntry?.id || id,
-                    name: albumEntry?.name || null,
-                    scope: 'local',
-                }
-                this.currentSelectedSongs = Array.isArray(albumEntry?.songs) ? albumEntry.songs : []
-                if(Array.isArray(this.currentSelectedSongs) && this.currentSelectedSongs.length > 0)
-                    this.getImgBase64(this.currentSelectedSongs[0].common.fileUrl).then(res => {
-                        this.currentSelectedFilePicUrl = res
+            if (type === 'localAlbum' || type === 'localArtist') {
+                const index = type === 'localAlbum' ? this.lookupIndex.albumsById : this.lookupIndex.artistsById
+                const entry = index[String(id)]
+                this.currentSelectedInfo = { id: entry?.id || id, name: entry?.name || null, scope: 'local' }
+                this.currentSelectedSongs = entry?.songs || []
+                const first = this.currentSelectedSongs[0]
+                if (first) {
+                    windowApi.getLocalMusicImage(first.common.fileUrl).then(cover => {
+                        if (this.currentSelectedSongs?.[0] === first) this.currentSelectedFilePicUrl = cover
                     })
-            }
-            if(type == 'localArtist') {
-                const artistEntry = this.lookupIndex.artistsById?.[String(id)] || null
-                this.currentSelectedInfo = {
-                    id: artistEntry?.id || id,
-                    name: artistEntry?.name || null,
-                    scope: 'local',
                 }
-                this.currentSelectedSongs = Array.isArray(artistEntry?.songs) ? artistEntry.songs : []
-                if(Array.isArray(this.currentSelectedSongs) && this.currentSelectedSongs.length > 0)
-                    this.getImgBase64(this.currentSelectedSongs[0].common.fileUrl).then(res => {
-                        this.currentSelectedFilePicUrl = res
-                    })
             }
         }
     },
-    persist: {
-        storage: localStorage,
-        pick: ['downloadList'],
-    },
+    persistFields: ['downloadList'],
 })

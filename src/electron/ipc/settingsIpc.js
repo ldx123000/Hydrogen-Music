@@ -1,7 +1,8 @@
+const { isDeepStrictEqual } = require('node:util')
 const {
     getDefaultSettings,
     normalizeSettings,
-} = require('../../shared/settingsSchema.cjs')
+} = require('../../shared/settingsSchema.mjs')
 const fs = require('fs')
 const path = require('path')
 
@@ -53,7 +54,7 @@ function registerSettingsIpc({ ipcMain, settingsStore, win, registerShortcuts })
         const settings = await settingsStore.get('settings')
         if (settings) {
             const normalizedSettings = normalizeDirectorySettings(settings)
-            settingsStore.set('settings', normalizedSettings)
+            if (!isDeepStrictEqual(settings, normalizedSettings)) settingsStore.set('settings', normalizedSettings)
             return normalizedSettings
         }
 

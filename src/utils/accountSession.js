@@ -5,7 +5,6 @@ import { useUserStore } from '../store/userStore'
 import { useCloudStore } from '../store/cloudStore'
 import { getCookie, isLogin, setCookies, updateStoredAuthCookies } from './authority'
 import { clearAccountScopedState } from './accountState'
-import { invalidateNcmApiCookieCache } from './request'
 import { resolveFavoritePlaylistMeta } from './favoritePlaylist'
 import { runIdleTask } from './player/idleTask'
 import { dialogOpen, noticeOpen } from './dialog'
@@ -57,7 +56,6 @@ async function ensureCsrfCookie() {
     try {
         const refreshResult = await refreshLogin()
         updateStoredAuthCookies(refreshResult)
-        invalidateNcmApiCookieCache()
     } catch (error) {
         console.warn('刷新网易云登录 Cookie 失败:', error)
     }
@@ -111,10 +109,7 @@ async function hydrateAccountSession(token) {
 
 async function clearCurrentAccountSessionState(token) {
     if (!isAccountSessionTokenActive(token)) return
-    invalidateNcmApiCookieCache()
     await clearAccountScopedState({ clearSessionCookies: true })
-    if (!isAccountSessionTokenActive(token)) return
-    invalidateNcmApiCookieCache()
 }
 
 export async function initializeCurrentAccountSession() {
@@ -126,7 +121,6 @@ export async function initializeCurrentAccountSession() {
     }
 
     await clearAccountScopedState({ clearCookies: false, clearSessionCookies: true, clearStores: false })
-    invalidateNcmApiCookieCache()
     await ensureCsrfCookie()
 
     try {
@@ -146,7 +140,6 @@ export async function applyLoginSession(data) {
     if (!isAccountSessionTokenActive(token)) return null
 
     setCookies(data)
-    invalidateNcmApiCookieCache()
     await ensureCsrfCookie()
 
     try {

@@ -46,8 +46,5 @@ export const useUserStore = defineStore('userStore', {
             this.favoritePlaylistName = playlist?.name ?? null
         }
     },
-    persist: {
-        storage: localStorage,
-        pick: ['user','biliUser','homePage','cloudDiskPage','personalFMPage','sirenPage','localOnlyMode','favoritePlaylistId','favoritePlaylistName']
-    },
+    persistFields: ['user', 'biliUser', 'homePage', 'cloudDiskPage', 'personalFMPage', 'sirenPage', 'localOnlyMode', 'favoritePlaylistId', 'favoritePlaylistName'],
 })

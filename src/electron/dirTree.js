@@ -1,5 +1,4 @@
-const fs = require('fs')
-const fsp = fs.promises
+const fsp = require('node:fs/promises')
 const path = require('path')
 const { parseFile } = require('music-metadata')
 const { nanoid } = require('nanoid')
@@ -14,32 +13,6 @@ const METADATA_PARSE_CONCURRENCY = 4
 const PROGRESS_BATCH_SIZE = 25
 const PROGRESS_BATCH_INTERVAL_MS = 100
 
-function createLimiter(limit) {
-    let activeCount = 0
-    const queue = []
-
-    const next = () => {
-        if (activeCount >= limit || queue.length === 0) return
-        activeCount += 1
-        const task = queue.shift()
-        task()
-    }
-
-    return (fn) => new Promise((resolve, reject) => {
-        queue.push(async () => {
-            try {
-                resolve(await fn())
-            } catch (error) {
-                reject(error)
-            } finally {
-                activeCount -= 1
-                next()
-            }
-        })
-        next()
-    })
-}
-
 function createFolderNode(name, dirPath) {
     return {
         name,
@@ -49,7 +22,7 @@ function createFolderNode(name, dirPath) {
     }
 }
 
-function createProgressReporter(win) {
+function createProgressReporter(onProgress) {
     let count = 0
     let lastEmittedCount = 0
     let lastEmitAt = 0
@@ -61,10 +34,10 @@ function createProgressReporter(win) {
             emitTimer = null
         }
         if (count === lastEmittedCount) return
-        if (!win || !win.webContents || win.webContents.isDestroyed()) return
+        if (!onProgress) return
         lastEmittedCount = count
         lastEmitAt = Date.now()
-        win.webContents.send('local-music-count', count)
+        onProgress(count)
     }
 
     const scheduleEmit = () => {
@@ -95,21 +68,18 @@ function createProgressReporter(win) {
     }
 }
 
-async function pathExists(targetPath) {
-    try {
-        await fsp.access(targetPath, fs.constants.F_OK)
-        return true
-    } catch (_) {
-        return false
-    }
+function sidecarKey(name) {
+    return process.platform === 'linux' ? name : name.toLowerCase()
 }
 
-async function enrichMetadataFromSidecars(filePath, metadata) {
+async function enrichMetadataFromSidecars(filePath, metadata, names) {
+    const complete = () => metadata.common.title?.trim() && metadata.common.album?.trim() && metadata.common.artists?.length
+    if (complete()) return
     const parsedPath = path.parse(filePath)
-    const metaPath = path.join(parsedPath.dir, parsedPath.name + '.json')
-    if (await pathExists(metaPath)) {
+    const metaName = parsedPath.name + '.json'
+    if (names.has(sidecarKey(metaName))) {
         try {
-            const metaRaw = await fsp.readFile(metaPath, 'utf8')
+            const metaRaw = await fsp.readFile(path.join(parsedPath.dir, metaName), 'utf8')
             const meta = JSON.parse(metaRaw)
             if ((!metadata.common.title || metadata.common.title.trim() === '') && meta?.name) {
                 metadata.common.title = meta.name
@@ -120,11 +90,14 @@ async function enrichMetadataFromSidecars(filePath, metadata) {
             if ((!metadata.common.album || metadata.common.album.trim() === '') && meta?.album) {
                 metadata.common.album = meta.album
             }
-        } catch (_) {}
+        } catch (error) {
+            console.warn('读取歌曲信息文件失败:', metaName, error)
+        }
     }
 
-    const lrcPath = path.join(parsedPath.dir, parsedPath.name + '.lrc')
-    if (!(await pathExists(lrcPath))) return
+    const lrcName = parsedPath.name + '.lrc'
+    if (complete() || !names.has(sidecarKey(lrcName))) return
+    const lrcPath = path.join(parsedPath.dir, lrcName)
 
     try {
         const lrcBuffer = await fsp.readFile(lrcPath)
@@ -147,12 +120,13 @@ async function enrichMetadataFromSidecars(filePath, metadata) {
                 metadata.common.album = value
             }
         }
-    } catch (_) {}
+    } catch (error) {
+        console.warn('读取歌词文件失败:', lrcPath, error)
+    }
 }
 
-async function createMusicFileNode(filePath, fileName, progressReporter, parseWithLimit) {
-    const ext = path.extname(filePath).toLowerCase()
-    if (!MUSIC_TYPES.has(ext)) return null
+async function createMusicFileNode(filePath, fileName, names) {
+    const ext = path.extname(fileName)
 
     const baseNode = {
         id: nanoid(),
@@ -160,14 +134,14 @@ async function createMusicFileNode(filePath, fileName, progressReporter, parseWi
         dirPath: filePath,
     }
 
-    const fileStat = await parseWithLimit(() => fsp.stat(filePath))
+    const fileStat = await fsp.stat(filePath)
     baseNode.modifiedTime = fileStat.mtimeMs
 
     try {
-        const metadata = await parseWithLimit(() => parseFile(filePath, { skipCovers: true }))
+        const metadata = await parseFile(filePath, { skipCovers: true })
         // A single artist credit is not listed in `artists`; fall back to the credit.
         metadata.common.artists = metadata.common.getArtists()
-        await enrichMetadataFromSidecars(filePath, metadata)
+        await enrichMetadataFromSidecars(filePath, metadata, names)
 
         baseNode.common = {
             localTitle: path.basename(filePath, ext),
@@ -203,91 +177,68 @@ async function createMusicFileNode(filePath, fileName, progressReporter, parseWi
         baseNode.format = {
             bitrate: 0,
             bitsPerSample: 0,
-            container: ext.substring(1),
+            container: ext.slice(1).toLowerCase(),
             duration: 0,
             sampleRate: 0,
         }
     }
 
-    progressReporter.increment()
     return baseNode
 }
 
-async function scanDirectory(dirPath, displayName, progressReporter, parseWithLimit) {
-    const dirTreeNode = createFolderNode(displayName, dirPath)
-    const metadataNode = createFolderNode(displayName, dirPath)
-
-    let entries = []
+// 每个目录只读一次。按原顺序领取文件，限制 stat、标签和附加文件的总并发数。
+async function scanDirectory(dirPath, name, progress, current) {
+    const dirTree = createFolderNode(name, dirPath)
+    const metadata = createFolderNode(name, dirPath)
+    let entries
     try {
         entries = await fsp.readdir(dirPath, { withFileTypes: true })
     } catch (error) {
         console.error('读取目录失败:', dirPath, error)
-        return { dirTree: dirTreeNode, metadata: metadataNode }
+        return { dirTree, metadata }
     }
 
-    const metadataChildren = []
-    const fileTasks = entries
-        .map((entry, index) => ({ entry, index, targetPath: path.join(dirPath, entry.name) }))
-        .filter(({ entry }) => entry.isFile())
-        .map(({ entry, index, targetPath }) => (
-            createMusicFileNode(targetPath, entry.name, progressReporter, parseWithLimit)
-                .then(node => ({ index, node }))
-                .catch(error => {
-                    console.warn('处理文件失败:', targetPath, error)
-                    return { index, node: null }
-                })
-        ))
-
-    for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i]
-        const targetPath = path.join(dirPath, entry.name)
-
-        try {
-            if (entry.isDirectory()) {
-                const childResult = await scanDirectory(targetPath, entry.name, progressReporter, parseWithLimit)
-                dirTreeNode.children.push(childResult.dirTree)
-                metadataChildren.push({ index: i, node: childResult.metadata })
-                continue
-            }
-        } catch (error) {
-            console.warn('处理文件失败:', targetPath, error)
+    const names = new Set()
+    for (const { name } of entries) {
+        if (!/\.(json|lrc)$/i.test(name)) continue
+        names.add(sidecarKey(name))
+    }
+    const files = []
+    const nodes = new Array(entries.length)
+    for (const [index, entry] of entries.entries()) {
+        if (!current()) break
+        if (entry.isDirectory()) {
+            const child = await scanDirectory(path.join(dirPath, entry.name), entry.name, progress, current)
+            dirTree.children.push(child.dirTree)
+            nodes[index] = child.metadata
+        } else if (entry.isFile() && MUSIC_TYPES.has(path.extname(entry.name).toLowerCase())) {
+            files.push(index)
         }
     }
 
-    const musicNodes = await Promise.all(fileTasks)
-    for (const result of musicNodes) {
-        if (result.node) metadataChildren.push(result)
+    let cursor = 0
+    async function worker() {
+        while (current() && cursor < files.length) {
+            const index = files[cursor++]
+            const fileName = entries[index].name
+            const filePath = path.join(dirPath, fileName)
+            try {
+                nodes[index] = await createMusicFileNode(filePath, fileName, names)
+                progress.increment()
+            } catch (error) {
+                console.warn('处理文件失败:', filePath, error)
+            }
+        }
     }
-
-    metadataChildren
-        .sort((a, b) => a.index - b.index)
-        .forEach(({ node }) => metadataNode.children.push(node))
-
-    return {
-        dirTree: dirTreeNode,
-        metadata: metadataNode,
-    }
+    await Promise.all(Array.from({ length: Math.min(files.length, METADATA_PARSE_CONCURRENCY) }, worker))
+    metadata.children = nodes.filter(Boolean)
+    return { dirTree, metadata }
 }
 
-module.exports = async function scanLocalMusicTree(baseDir, win) {
-    const resolvedPath = path.isAbsolute(baseDir) ? path.normalize(baseDir) : path.resolve(__dirname, baseDir)
-    if (!(await pathExists(resolvedPath))) {
-        console.error('路径不存在:', resolvedPath)
-        return {
-            dirTree: createFolderNode(baseDir, resolvedPath),
-            metadata: createFolderNode(baseDir, resolvedPath),
-            count: 0,
-        }
-    }
-
-    const progressReporter = createProgressReporter(win)
-    const parseWithLimit = createLimiter(METADATA_PARSE_CONCURRENCY)
-    const result = await scanDirectory(resolvedPath, baseDir, progressReporter, parseWithLimit)
-    progressReporter.flush()
-
-    return {
-        dirTree: result.dirTree,
-        metadata: result.metadata,
-        count: progressReporter.getCount(),
-    }
+module.exports = async function scanLocalMusicTree(baseDir, onProgress, current = () => true) {
+    const resolvedPath = path.resolve(__dirname, baseDir)
+    const progress = createProgressReporter(onProgress)
+    const result = await scanDirectory(resolvedPath, baseDir, progress, current)
+    progress.flush()
+    return { ...result, count: progress.getCount() }
 }

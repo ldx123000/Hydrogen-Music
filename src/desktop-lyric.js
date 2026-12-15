@@ -30,7 +30,3 @@ window.addEventListener('storage', (e) => {
     setTheme(mode)
   }
 })
-
-if (window.electronAPI) {
-  window.electronAPI.lyricWindowReady()
-}

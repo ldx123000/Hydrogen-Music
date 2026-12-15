@@ -51,7 +51,6 @@
     "nodemon": "^3.1.10",
     "opencc-js": "^1.0.5",
     "pinia": "^3.0.3",
-    "pinia-plugin-persistedstate": "^4.5.0",
     "plyr": "^3.8.3",
     "qrcode": "^1.5.4",
     "rollup": "npm:@rollup/wasm-node@^4.52.5",
