@@ -2,6 +2,7 @@ const fs = require('fs')
 const path = require('path')
 const iconv = require('iconv-lite')
 const { parseFile } = require('music-metadata')
+const { readMp4Lyrics } = require('./mp4Lyrics')
 
 const regTimeTag = /\[\d{1,3}\s*[:：\.\uFF0E\u3002,，;；\/\-_\s]\s*\d{1,2}(?:\s*[:：\.\uFF0E\u3002,，;；\/\-_\s]\s*\d{1,3})?\]/m
 const sidecarExtPriority = Object.freeze({
@@ -239,7 +240,7 @@ function selectBestLyricCandidate(candidates) {
 }
 
 function shouldReadLyricTag(tagId) {
-    if (!tagId) return false
+    if (!tagId || tagId.includes('lyricist')) return false
     return tagId.includes('lyric') || tagId.includes('lrc') || wantedLyricTagIds.has(tagId)
 }
 
@@ -349,11 +350,18 @@ async function collectEmbeddedLyricCandidates(filePath, options = {}) {
         for (const tag of entries) {
             const tagId = String(tag && tag.id || '').toLowerCase()
             if (!shouldReadLyricTag(tagId)) continue
+            // Binary ASF synchronized lyrics interleave UTF-16 strings with timestamps.
+            if (tagId === 'wm/lyrics_synchronised' && tag.value instanceof Uint8Array) continue
             pushCandidate(tag && tag.value, tagId)
         }
     }
 
     pushCandidate(metadata.common && metadata.common.lyrics, 'common:lyrics')
+
+    if (!candidates.length && !options.parseMetadata && /\.(m4a|mp4|mpeg4)$/i.test(filePath)) {
+        const lyrics = await readMp4Lyrics(filePath)
+        if (lyrics) pushCandidate(lyrics, 'lyrics')
+    }
 
     return candidates
 }
