@@ -61,17 +61,22 @@ function indexPlaylistSongs(songs, privileges = []) {
 }
 
 async function loadPlaylistSongs(trackIds, options, knownSongs) {
-    const missingIds = []
+    const missingIds = new Set()
     for (const { id } of trackIds) {
-        if (!knownSongs.has(String(id))) missingIds.push(id)
+        if (!knownSongs.has(String(id))) missingIds.add(String(id))
     }
     // 只为本页缺少的歌曲建索引，所有分页共享只读的已知歌曲表。
     let fetched
-    if (missingIds.length) {
-        const result = await getSongDetail(missingIds, options)
+    if (missingIds.size) {
+        const result = await getSongDetail([...missingIds], options)
         fetched = indexPlaylistSongs(result.songs, result.privileges)
     }
     return trackIds.map(({ id }) => knownSongs.get(String(id)) || fetched?.get(String(id))).filter(Boolean)
+}
+
+const searchLookup = (section, buildText) => state => {
+    const index = state.searchIndexById[section]
+    return (entry, fallbackKey) => index[getSearchEntryKey(entry, fallbackKey)] || buildText(entry)
 }
 
 export const useLibraryStore = defineStore('libraryStore', {
@@ -108,6 +113,11 @@ export const useLibraryStore = defineStore('libraryStore', {
             libraryDetailStatus: 'idle',
             playlistDynamicStatus: 'idle',
         }
+    },
+    getters: {
+        getSongSearchText: searchLookup('songs', buildCloudSongSearchText),
+        getAlbumSearchText: searchLookup('albums', buildAlbumSearchText),
+        getMVSearchText: searchLookup('mvs', buildMVSearchText),
     },
     actions: {
         changeLibraryList(type) {
@@ -254,15 +264,6 @@ export const useLibraryStore = defineStore('libraryStore', {
                 mvs: nextMvsIndex,
             }
         },
-        getSongSearchText(song, fallbackKey = '0') {
-            return this.searchIndexById?.songs?.[getSearchEntryKey(song, fallbackKey)] || buildCloudSongSearchText(song)
-        },
-        getAlbumSearchText(album, fallbackKey = '0') {
-            return this.searchIndexById?.albums?.[getSearchEntryKey(album, fallbackKey)] || buildAlbumSearchText(album)
-        },
-        getMVSearchText(mv, fallbackKey = '0') {
-            return this.searchIndexById?.mvs?.[getSearchEntryKey(mv, fallbackKey)] || buildMVSearchText(mv)
-        },
         trimDetailScrollMemory() {
             this.detailScrollMemory = trimRecordMap(this.detailScrollMemory, this.detailScrollMemoryLimit, 100)
         },
@@ -393,8 +394,7 @@ export const useLibraryStore = defineStore('libraryStore', {
             }
             return this.libraryDetailToken == token && this.playlistHydration.status == 'completed'
         },
-        async hydratePlaylistRemaining(id, trackIds, token, initialOffset, options = {}) {
-            const knownSongs = new Map((this.libraryInfo.tracks ?? []).map(song => [String(song.id), song]))
+        async hydratePlaylistRemaining(trackIds, token, initialOffset, options, knownSongs) {
             const pageCount = Math.ceil((trackIds.length - initialOffset) / PLAYLIST_PAGE_SIZE)
             const pages = []
             let cursor = 0
@@ -414,8 +414,8 @@ export const useLibraryStore = defineStore('libraryStore', {
             await Promise.all(Array.from({ length: Math.min(PLAYLIST_HYDRATION_CONCURRENCY, pageCount) }, worker))
             return this.libraryDetailToken === token ? pages.flat() : []
         },
-        startPlaylistHydrationTask(playlistId, trackIds, token, initialOffset, options = {}) {
-            const hydrationTask = this.hydratePlaylistRemaining(playlistId, trackIds, token, initialOffset, options)
+        startPlaylistHydrationTask(playlistId, trackIds, token, initialOffset, options, knownSongs) {
+            const hydrationTask = this.hydratePlaylistRemaining(trackIds, token, initialOffset, options, knownSongs)
                 .then(remainingSongs => {
                     if (this.libraryDetailToken != token) return
                     this.librarySongs.push(...remainingSongs)
@@ -442,7 +442,8 @@ export const useLibraryStore = defineStore('libraryStore', {
         resumePlaylistHydrationFromCache(id) {
             if (this.playlistHydration.status == 'completed') return
             this.playlistHydration.status = 'loading'
-            this.startPlaylistHydrationTask(id, this.libraryInfo.trackIds, this.libraryDetailToken, this.playlistHydration.nextOffset)
+            const knownSongs = new Map((this.libraryInfo.tracks ?? []).map(song => [String(song.id), song]))
+            this.startPlaylistHydrationTask(id, this.libraryInfo.trackIds, this.libraryDetailToken, this.playlistHydration.nextOffset, {}, knownSongs)
         },
         async updateLibraryDetail(id, routerName, options = {}) {
             const { force = false, deferRemaining = false } = options
@@ -470,7 +471,8 @@ export const useLibraryStore = defineStore('libraryStore', {
             try {
                 if (routerName == 'playlist') {
                     const initialLoad = this.loadPlaylistDetail(id, token, { ...options, preserveContent })
-                    this.playlistHydrationPromise = initialLoad
+                    // 复用同步结果时，剩余分页可能已启动，不能再用首屏任务覆盖它。
+                    if (!this.playlistHydrationPromise) this.playlistHydrationPromise = initialLoad
                     await initialLoad
                     if (this.libraryDetailToken == token && this.playlistHydrationPromise === initialLoad) this.playlistHydrationPromise = null
                 }
@@ -506,10 +508,10 @@ export const useLibraryStore = defineStore('libraryStore', {
                 this.playlistDynamicStatus = 'failed'
             }
         },
-        async loadPlaylistDetail(id, token, options) {
+        async loadPlaylistDetail(id, token, { detailResult, ...options }) {
             const playlistId = String(id)
             this.playlistHydration = createPlaylistHydrationState({ id: playlistId, status: 'loading' })
-            const result = await getPlaylistDetail({ id: playlistId }, options)
+            const result = detailResult ?? await getPlaylistDetail({ id: playlistId }, options)
             if (this.libraryDetailToken != token) return
             const playlist = result.playlist
             const trackIds = playlist.trackIds
@@ -548,7 +550,7 @@ export const useLibraryStore = defineStore('libraryStore', {
                 status: nextOffset == trackIds.length ? 'completed' : 'loading',
             })
             if (nextOffset < trackIds.length) {
-                this.startPlaylistHydrationTask(playlistId, trackIds, token, nextOffset, options)
+                this.startPlaylistHydrationTask(playlistId, trackIds, token, nextOffset, options, knownSongs)
             }
         },
         async updateAlbumDetail(id, token = this.libraryDetailToken) {

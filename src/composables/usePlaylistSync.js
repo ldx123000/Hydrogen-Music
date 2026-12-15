@@ -1,4 +1,4 @@
-import { nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getPlaylistDetail } from '../api/playlist'
 import { getLikelist } from '../api/user'
@@ -41,6 +41,8 @@ export function usePlaylistSync() {
     const router = useRouter()
     const userStore = useUserStore()
     const libraryStore = useLibraryStore()
+    const favoriteSignature = computed(() => getLikelistSignature(userStore.likelist))
+    const playlistSignature = computed(() => getPlaylistSignature(libraryStore.libraryInfo))
     let lastFavoriteSyncAt = 0
     let lastOverviewRefreshAt = 0
     let lastPlaylistSyncAt = 0
@@ -87,12 +89,12 @@ export function usePlaylistSync() {
         lastFavoriteSyncAt = now
 
         const syncUserId = String(userId)
-        const startingSignature = getLikelistSignature(userStore.likelist)
+        const startingSignature = favoriteSignature.value
         const task = (async () => {
             const result = await getLikelist(userId, { silent: true })
             if (String(userStore.user?.userId || '') != syncUserId) return false
 
-            const currentSignature = getLikelistSignature(userStore.likelist)
+            const currentSignature = favoriteSignature.value
             if (currentSignature != startingSignature || !Array.isArray(result?.ids)) return false
             if (getLikelistSignature(result.ids) == currentSignature) return false
 
@@ -129,27 +131,24 @@ export function usePlaylistSync() {
         if (!force && now - lastPlaylistSyncAt < PLAYLIST_SYNC_MIN_INTERVAL) return false
         lastPlaylistSyncAt = now
 
-        const currentPlaylist = String(libraryStore.libraryInfo?.id || '') == playlistId
-            ? libraryStore.libraryInfo
-            : null
-        const currentSignature = getPlaylistSignature(currentPlaylist)
+        if (String(libraryStore.libraryInfo?.id) !== playlistId) return false
+        const currentSignature = playlistSignature.value
+        const token = libraryStore.libraryDetailToken
+        const userId = userStore.user?.userId
         const task = (async () => {
             const result = await getPlaylistDetail({ id: playlistId, timestamp: Date.now() }, { silent: true })
-            if (getCurrentPlaylistId() != playlistId || libraryStore.libraryDetailStatus != 'ready') return false
+            if (getCurrentPlaylistId() !== playlistId || libraryStore.libraryDetailStatus !== 'ready'
+                || libraryStore.libraryDetailToken !== token || userStore.localOnlyMode
+                || userStore.user?.userId !== userId || playlistSignature.value !== currentSignature) return false
 
-            const activePlaylist = String(libraryStore.libraryInfo?.id || '') == playlistId
-                ? libraryStore.libraryInfo
-                : null
-            if (getPlaylistSignature(activePlaylist) != currentSignature) return false
-
-            const latestPlaylist = result?.playlist || null
-            if (!latestPlaylist || getPlaylistSignature(latestPlaylist) == currentSignature) return false
+            const latestPlaylist = result?.playlist
+            if (String(latestPlaylist?.id) !== playlistId || !Array.isArray(latestPlaylist.trackIds)
+                || getPlaylistSignature(latestPlaylist) === currentSignature) return false
 
             schedulePlaylistCacheInvalidation()
             requestPlaylistOverviewRefresh()
             libraryStore.invalidatePlaylistDetailCache(playlistId)
-            await libraryStore.updatePlaylistDetail(playlistId, { deferRemaining: true, silent: true })
-            return true
+            return libraryStore.updatePlaylistDetail(playlistId, { deferRemaining: true, silent: true, detailResult: result })
         })().catch(error => {
             console.warn('同步歌单失败:', error)
             return false

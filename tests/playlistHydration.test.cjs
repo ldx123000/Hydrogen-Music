@@ -12,6 +12,7 @@ test('桌面歌单分页和搜索缓存', async t => {
     getItem(key) { if (key === 'cookie:MUSIC_U') reads++; return null },
     setItem() {},
   }
+  let detailRequests = 0
   const pages = []
   const ids = Array.from({ length: 508 }, (_, i) => i + 1)
   ids[333] = 1
@@ -20,6 +21,7 @@ test('桌面歌单分页和搜索缓存', async t => {
       const pathname = new URL(url).pathname
       if (pathname === '/playlist/detail/dynamic') return { status: 200, data: { subscribed: true } }
       if (pathname === '/playlist/detail') {
+        detailRequests++
         const tracks = [1, 2, 4, 303].map(id => ({ id, name: '原曲' + id }))
         const playlist = { id: params.id, trackIds: ids.map(id => ({ id })), tracks }
         return { status: 200, data: { playlist } }
@@ -75,6 +77,50 @@ test('桌面歌单分页和搜索缓存', async t => {
     assert.ok(store.restoreLibraryDetailFromCache(8, 'playlist'))
     assert.ok(store.getSongSearchText(store.librarySongs[2]).includes('分页3'))
     assert.equal(pages.length, 6)
+  })
+
+  await t.test('直接采用同步拿到的详情，分页去重并保留重复位置、权限和搜索文本', async () => {
+    pages.length = 0
+    const before = detailRequests
+    const detailResult = {
+      playlist: {
+        id: 10, trackIds: [5, 9, '9', 6].map(id => ({ id })),
+        tracks: [{ id: 5, name: 'AAA' }, { id: 6, name: 'BBB' }],
+      },
+      privileges: [{ id: 6, fee: 4 }],
+    }
+    await store.updatePlaylistDetail(10, { detailResult, deferRemaining: true, silent: true })
+    await flush()
+    assert.equal(detailRequests, before)
+    assert.equal(pages.length, 1)
+    assert.deepEqual(pages[0].requested, [9])
+    pages[0].finish()
+    assert.ok(await store.waitForPlaylistHydration(10))
+    assert.deepEqual(store.librarySongs.map(song => song.id), [5, 9, 9, 6])
+    assert.equal(store.librarySongs[3].reason, '付费专辑')
+    assert.equal(store.getSongSearchText({ id: 6 }), 'bbb')
+  })
+
+  await t.test('排序每首只取一次字段，缺失项置尾，搜索保留排序后的队列位置', async () => {
+    const { createSortedSongEntries } = await server.ssrLoadModule('/src/utils/songSort.js')
+    const { normalizeSongFilterKeyword } = await server.ssrLoadModule('/src/utils/songFilter.js')
+    const songs = ['B10', '  b2 ', 'b2', '', 'A'].map((name, i) => ({ name, id: i + 1 }))
+    let reads = 0
+    const entries = createSortedSongEntries(songs, 'artist-desc', {
+      getArtist(song) { reads++; return song.name },
+    })
+    assert.equal(reads, songs.length)
+    assert.deepEqual(entries.map(entry => entry.sourceIndex), [0, 1, 2, 4, 3])
+    store.indexLibrarySongs(songs)
+    const keyword = normalizeSongFilterKeyword(' A ')
+    const filtered = entries.filter(({ song }) => store.getSongSearchText(song).includes(keyword))
+    assert.deepEqual(filtered.map(entry => [entry.sourceIndex, entry.queueIndex]), [[4, 3]])
+    const times = [10, 0, -5, 5, null]
+    for (const order of ['asc', 'desc']) {
+      const sorted = createSortedSongEntries(songs, 'time-' + order, { getTime: song => times[song.id - 1] })
+      assert.deepEqual(sorted.map(entry => entry.sourceIndex), order === 'asc' ? [3, 0, 1, 2, 4] : [0, 3, 1, 2, 4])
+    }
+    assert.deepEqual(createSortedSongEntries(songs, 'default').map(entry => entry.song), songs)
   })
 
   await t.test('离开歌单后不再请求新页，迟到的结果不覆盖当前内容', async () => {

@@ -36,6 +36,16 @@ export const useLocalStore = defineStore('localStore', {
             lookupIndex: createLookupIndexState(),
         }
     },
+    getters: {
+        getSongSearchText(state) {
+            const { local, downloaded } = state.lookupIndex.songSearchByScope
+            return (song, scope) => {
+                const id = song?.id
+                if (!id) return ''
+                return scope === 'downloaded' ? downloaded[id] || local[id] || '' : local[id] || downloaded[id] || ''
+            }
+        },
+    },
     actions: {
         updateDownloadList(list) {
             if(!this.downloadedFolderSettings) {noticeOpen("请先在设置中设置下载目录", 2);return}
@@ -70,18 +80,6 @@ export const useLocalStore = defineStore('localStore', {
             }
 
             this.lookupIndex = nextLookupIndex
-        },
-        getSongSearchText(song, scope = null) {
-            const songId = String(song?.id || '')
-            if (!songId) return ''
-
-            if (scope && this.lookupIndex.songSearchByScope?.[scope]?.[songId]) {
-                return this.lookupIndex.songSearchByScope[scope][songId]
-            }
-
-            return this.lookupIndex.songSearchByScope?.local?.[songId]
-                || this.lookupIndex.songSearchByScope?.downloaded?.[songId]
-                || ''
         },
         updateLocalMusicDetail(type, query, id) {
             this.currentType = type

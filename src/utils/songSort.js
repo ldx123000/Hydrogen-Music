@@ -18,7 +18,7 @@ const pinyinInitialBoundaries = [
 const initialCache = new Map()
 
 const getTextInitial = text => {
-    const firstCharacter = Array.from(text)[0] || ''
+    const [firstCharacter] = text
     if (initialCache.has(firstCharacter)) return initialCache.get(firstCharacter)
 
     let initial = '~'
@@ -32,27 +32,6 @@ const getTextInitial = text => {
     }
     initialCache.set(firstCharacter, initial)
     return initial
-}
-
-const compareText = (left, right, direction) => {
-    const leftText = String(left || '').trim()
-    const rightText = String(right || '').trim()
-    if (!leftText && !rightText) return 0
-    if (!leftText) return 1
-    if (!rightText) return -1
-    const initialResult = initialCollator.compare(getTextInitial(leftText), getTextInitial(rightText))
-    return (initialResult || textCollator.compare(leftText, rightText)) * direction
-}
-
-const compareTime = (left, right, direction) => {
-    const leftTime = Number(left)
-    const rightTime = Number(right)
-    const hasLeftTime = Number.isFinite(leftTime) && leftTime > 0
-    const hasRightTime = Number.isFinite(rightTime) && rightTime > 0
-    if (!hasLeftTime && !hasRightTime) return 0
-    if (!hasLeftTime) return 1
-    if (!hasRightTime) return -1
-    return (leftTime - rightTime) * direction
 }
 
 export function createSongSortOptions(timeLabel = '') {
@@ -74,25 +53,40 @@ export function createSongSortOptions(timeLabel = '') {
     return options
 }
 
-export function sortSongEntries(entries, mode, {
-    getTitle = entry => entry?.song?.name,
-    getArtist = entry => entry?.song?.ar?.map(artist => artist.name).join('/'),
+// 只提取一次排序字段。排序后保留两个下标，搜索结果仍指向完整播放队列。
+export function createSortedSongEntries(songs, mode, {
+    getTitle = song => song?.name,
+    getArtist = song => song?.ar?.map(artist => artist.name).join('/'),
     getTime = () => 0,
 } = {}) {
-    if (mode === SONG_SORT_DEFAULT) return entries.slice()
+    if (!Array.isArray(songs)) return []
+    const entries = songs.map((song, sourceIndex) => ({ song, sourceIndex, queueIndex: sourceIndex }))
+    if (mode === SONG_SORT_DEFAULT) return entries
 
+    const sort = /^(title|artist|time)-(asc|desc)$/.exec(mode)
+    if (!sort) return entries
+    const [, field, order] = sort
+    const read = { title: getTitle, artist: getArtist, time: getTime }[field]
+    const byTime = field === 'time'
+    const direction = order === 'desc' ? -1 : 1
+    const keys = entries.map(({ song }) => {
+        const value = read(song)
+        if (byTime) {
+            const time = Number(value)
+            return Number.isFinite(time) && time > 0 ? time : null
+        }
+        const text = String(value || '').trim()
+        return text ? { text, initial: getTextInitial(text) } : null
+    })
+    entries.sort((a, b) => {
+        const left = keys[a.sourceIndex]
+        const right = keys[b.sourceIndex]
+        if (left === null) return right === null ? 0 : 1
+        if (right === null) return -1
+        const comparison = byTime ? left - right
+            : initialCollator.compare(left.initial, right.initial) || textCollator.compare(left.text, right.text)
+        return comparison * direction
+    })
+    entries.forEach((entry, index) => { entry.queueIndex = index })
     return entries
-        .map((entry, originalIndex) => ({ entry, originalIndex }))
-        .sort((left, right) => {
-            let result = 0
-            if (mode === 'title-asc') result = compareText(getTitle(left.entry), getTitle(right.entry), 1)
-            else if (mode === 'title-desc') result = compareText(getTitle(left.entry), getTitle(right.entry), -1)
-            else if (mode === 'artist-asc') result = compareText(getArtist(left.entry), getArtist(right.entry), 1)
-            else if (mode === 'artist-desc') result = compareText(getArtist(left.entry), getArtist(right.entry), -1)
-            else if (mode === 'time-desc') result = compareTime(getTime(left.entry), getTime(right.entry), -1)
-            else if (mode === 'time-asc') result = compareTime(getTime(left.entry), getTime(right.entry), 1)
-
-            return result || left.originalIndex - right.originalIndex
-        })
-        .map(item => item.entry)
 }

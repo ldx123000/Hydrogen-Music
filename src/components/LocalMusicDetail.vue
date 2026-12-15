@@ -2,9 +2,9 @@
   import { ref, computed, nextTick, watch } from 'vue'
   import { useRouter, onBeforeRouteUpdate} from 'vue-router';
   import { songTime2 } from '../utils/time';
-  import { addLocalMusicTOList, setShuffledList } from '../utils/player/lazy'
-  import { matchSearchText, normalizeSongFilterKeyword } from '../utils/songFilter';
-  import { createSongSortOptions, sortSongEntries } from '../utils/songSort';
+  import { addLocalMusicTOList } from '../utils/player/lazy'
+  import { normalizeSongFilterKeyword } from '../utils/songFilter';
+  import { createSongSortOptions, createSortedSongEntries } from '../utils/songSort';
   import SongFilterInput from './SongFilterInput.vue';
   import SongSortControl from './SongSortControl.vue';
   import { useLocalStore } from '../store/localStore';
@@ -16,7 +16,7 @@
   const { updateLocalMusicDetail } = localStore
   const { currentType, currentSelectedInfo, currentSelectedSongs, currentSelectedFilePicUrl } = storeToRefs(localStore)
   const playerStore = usePlayerStore()
-  const { songId, playMode, playing } =storeToRefs(playerStore)
+  const { songId, playing } =storeToRefs(playerStore)
   const otherStore = useOtherStore()
   const localSearchKeyword = ref('')
   const localSortMode = ref('default')
@@ -43,34 +43,26 @@
       if(operation) router.forward()
       else router.back()
   }
-  const sortedSongEntries = computed(() => {
-    const songs = Array.isArray(currentSelectedSongs.value) ? currentSelectedSongs.value : []
-    const entries = songs
-      .map((item, sourceIndex) => ({
-        song: item,
-        sourceIndex,
-        rowKey: String(item?.id ?? `local-${sourceIndex}`),
-      }))
-
-    return sortSongEntries(entries, localSortMode.value, {
-      getTitle: entry => entry.song?.common?.title || entry.song?.common?.localTitle,
-      getArtist: entry => entry.song?.common?.artists?.join('/'),
-      getTime: entry => entry.song?.modifiedTime,
-    }).map((entry, queueIndex) => ({ ...entry, queueIndex }))
-  })
+  const sortedSongEntries = computed(() => createSortedSongEntries(currentSelectedSongs.value, localSortMode.value, {
+    getTitle: song => song?.common?.title || song?.common?.localTitle,
+    getArtist: song => song?.common?.artists?.join('/'),
+    getTime: song => song?.modifiedTime,
+  }))
+  const sortedSongs = computed(() => localSortMode.value === 'default'
+    ? currentSelectedSongs.value : sortedSongEntries.value.map(entry => entry.song))
   const hasChangedLocalSort = computed(() => localSortMode.value != 'default'
     && sortedSongEntries.value.some((entry, index) => entry.sourceIndex != index))
+  const normalizedKeyword = computed(() => normalizeSongFilterKeyword(localSearchKeyword.value))
   const filteredSongEntries = computed(() => {
-    const keyword = normalizeSongFilterKeyword(localSearchKeyword.value)
-    return sortedSongEntries.value
-      .filter(entry => !keyword || matchSearchText(localStore.getSongSearchText(entry.song, currentLocalScope.value), keyword))
+    const keyword = normalizedKeyword.value
+    if (!keyword) return sortedSongEntries.value
+    const lookup = localStore.getSongSearchText
+    const scope = currentLocalScope.value
+    return sortedSongEntries.value.filter(entry => lookup(entry.song, scope).includes(keyword))
   })
-  const hasLocalSearchKeyword = computed(() => normalizeSongFilterKeyword(localSearchKeyword.value) !== '')
-  const showLocalSearchEmpty = computed(() => hasLocalSearchKeyword.value && filteredSongEntries.value.length == 0)
+  const showLocalSearchEmpty = computed(() => normalizedKeyword.value !== '' && filteredSongEntries.value.length == 0)
   const play = async (item, queueIndex) => {
-    const sortedSongs = sortedSongEntries.value.map(entry => entry.song)
-    await addLocalMusicTOList(router.currentRoute.value.name, sortedSongs, item.id, queueIndex)
-    if(playMode.value == 3) await setShuffledList()
+    await addLocalMusicTOList(router.currentRoute.value.name, sortedSongs.value, item.id, queueIndex)
   }
   const openMenu = (e, item) => {
     otherStore.contextMenuShow = true
@@ -116,7 +108,10 @@
             <span class="empty-title">未找到相关歌曲</span>
           </div>
           <template v-else>
-            <div class="list-item" :key="entry.rowKey" :class="{'list-item-playing': songId == entry.song.id}" @dblclick="play(entry.song, entry.queueIndex)" @contextmenu="openMenu($event,entry.song)" v-for="entry in filteredSongEntries">
+            <div v-for="entry in filteredSongEntries" :key="String(entry.song?.id ?? `local-${entry.sourceIndex}`)"
+              v-memo="[entry, songId == entry.song.id, songId == entry.song.id && playing]"
+              class="list-item" :class="{'list-item-playing': songId == entry.song.id}"
+              @dblclick="play(entry.song, entry.queueIndex)" @contextmenu="openMenu($event, entry.song)">
               <div class="item-title">
                 <div class="item-state">
                     <div class="playing-eq" v-show="(songId == entry.song.id)" :class="{ 'is-paused': !playing }" aria-hidden="true">

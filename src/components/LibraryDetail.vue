@@ -9,8 +9,8 @@ import { subArtist } from '../api/artist';
 import { formatTime } from '../utils/time';
 import { playAll } from '../utils/player/lazy';
 import { scheduleAlbumSublistCacheInvalidation, scheduleArtistSublistCacheInvalidation } from '../utils/cacheInvalidation';
-import { matchSearchText, normalizeSongFilterKeyword } from '../utils/songFilter';
-import { createSongSortOptions, sortSongEntries } from '../utils/songSort';
+import { normalizeSongFilterKeyword } from '../utils/songFilter';
+import { createSongSortOptions, createSortedSongEntries } from '../utils/songSort';
 import LibrarySongList from './LibrarySongList.vue';
 import LibraryAlbumList from './LibraryAlbumList.vue';
 import LibraryMVList from '../components/LibraryMVList.vue';
@@ -219,39 +219,34 @@ const playlistTrackAddedAt = computed(() => {
     trackIds.forEach(track => addedAtBySongId.set(String(track?.id ?? ''), track?.at));
     return addedAtBySongId;
 });
-const sortedLibraryEntries = computed(() => {
-    const songs = Array.isArray(librarySongs.value) ? librarySongs.value : [];
-    const entries = songs.map((song, sourceIndex) => ({ song, sourceIndex }));
-    return sortSongEntries(entries, songSortMode.value, {
-        getTitle: entry => entry.song?.name,
-        getArtist: entry => entry.song?.ar?.map(artist => artist.name).join('/'),
-        getTime: entry => playlistTrackAddedAt.value.get(String(entry.song?.id ?? '')),
-    }).map((entry, queueIndex) => ({ ...entry, queueIndex }));
-});
+const sortedLibraryEntries = computed(() => createSortedSongEntries(librarySongs.value, songSortMode.value, {
+    getTime: song => playlistTrackAddedAt.value.get(String(song?.id ?? '')),
+}));
 const hasChangedSongSort = computed(() => songSortMode.value != 'default'
     && sortedLibraryEntries.value.some((entry, index) => entry.sourceIndex != index));
-const sortedLibrarySongs = computed(() => sortedLibraryEntries.value.map(entry => entry.song));
+const sortedLibrarySongs = computed(() => songSortMode.value === 'default'
+    ? librarySongs.value || [] : sortedLibraryEntries.value.map(entry => entry.song));
 const songFilterEntries = computed(() => {
-    return sortedLibraryEntries.value
-        .filter(entry => !showSongSearch.value || !hasSongSearchKeyword.value || matchSearchText(libraryStore.getSongSearchText(entry.song, `song-${entry.sourceIndex}`), normalizedSongSearchKeyword.value));
-});
-const visibleLibrarySongs = computed(() => {
-    if (!showSongSearch.value) return sortedLibrarySongs.value;
-    return songFilterEntries.value.map(entry => entry.song);
-});
-const visibleLibrarySourceIndexes = computed(() => {
     if (!showSongSearch.value || !hasSongSearchKeyword.value) return null;
-    return songFilterEntries.value.map(entry => entry.queueIndex);
+    const keyword = normalizedSongSearchKeyword.value;
+    const lookup = libraryStore.getSongSearchText;
+    return sortedLibraryEntries.value.filter(({ song, sourceIndex }) => lookup(song, `song-${sourceIndex}`).includes(keyword));
 });
+const visibleLibrarySongs = computed(() => songFilterEntries.value?.map(entry => entry.song) ?? sortedLibrarySongs.value);
+const visibleLibrarySourceIndexes = computed(() => songFilterEntries.value?.map(entry => entry.queueIndex) ?? null);
 const visibleArtistAlbums = computed(() => {
     const albums = Array.isArray(libraryAlbum.value) ? libraryAlbum.value : [];
     if (!isArtistAlbumRoute.value || !hasSongSearchKeyword.value) return albums;
-    return albums.filter((album, index) => matchSearchText(libraryStore.getAlbumSearchText(album, `album-${index}`), normalizedSongSearchKeyword.value));
+    const keyword = normalizedSongSearchKeyword.value;
+    const lookup = libraryStore.getAlbumSearchText;
+    return albums.filter((album, index) => lookup(album, `album-${index}`).includes(keyword));
 });
 const visibleArtistMVs = computed(() => {
     const mvs = Array.isArray(libraryMV.value) ? libraryMV.value : [];
     if (!isArtistMVRoute.value || !hasSongSearchKeyword.value) return mvs;
-    return mvs.filter((mv, index) => matchSearchText(libraryStore.getMVSearchText(mv, `mv-${index}`), normalizedSongSearchKeyword.value));
+    const keyword = normalizedSongSearchKeyword.value;
+    const lookup = libraryStore.getMVSearchText;
+    return mvs.filter((mv, index) => lookup(mv, `mv-${index}`).includes(keyword));
 });
 const currentSearchResultCount = computed(() => {
     if (isArtistAlbumRoute.value) return visibleArtistAlbums.value.length;
