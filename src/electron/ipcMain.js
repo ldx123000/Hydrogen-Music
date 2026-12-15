@@ -137,9 +137,6 @@ module.exports = function registerMainIpc(win, app, lyricFunctions = {}) {
         if (!isHttpUrl(parsedUrl)) return
         shell.openExternal(parsedUrl.toString())
     })
-    ipcMain.on('download-start', () => {
-        win.webContents.send('download-next')
-    })
 
     registerNcmIpc({ ipcMain, win })
     registerRemoteMediaIpc({ ipcMain })

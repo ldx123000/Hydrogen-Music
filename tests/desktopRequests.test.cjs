@@ -268,4 +268,95 @@ test('桌面请求、预取和账号隔离', async t => {
     assert.equal(second.quality, 'hires')
     assert.equal((await getSettingsSnapshot()).quality, 'hires')
   })
+
+  await t.test('下载队列在解析、传输时暂停或删除，迟到的回调不串歌或跳过下一首', async t => {
+    const { useLocalStore } = await load('store/localStore')
+    const { initDownloadManager } = await load('utils/downloadManager')
+    const local = useLocalStore(pinia)
+    local.downloadedFolderSettings = '/music'
+    const urls = new Map()
+    const sent = []
+    const controls = []
+    let done
+    windowApi.downloadNext = fn => { done = fn }
+    windowApi.downloadError = () => {}
+    windowApi.download = file => sent.push(structuredClone(file))
+    windowApi.downloadCancel = () => controls.push('cancel')
+    windowApi.downloadPause = () => controls.push('pause')
+    windowApi.downloadResume = () => controls.push('resume')
+    mockNcm((path, { id }) => {
+      if (path === '/lyric') return { lrc: { lyric: '歌词' + id } }
+      assert.equal(path, '/song/url/v1')
+      const promise = Promise.withResolvers()
+      urls.set(id, promise)
+      return promise.promise
+    })
+    const song = id => ({ name: '歌' + id, id, ar: [{ name: '歌手' + id }], al: { name: '专辑' + id } })
+    const resolve = async id => {
+      urls.get(id).resolve({ data: [{ url: 'https://example.org/' + id, type: 'flac' }] })
+      await flush()
+    }
+    const { effectScope } = require('vue')
+    const scope = effectScope()
+    t.after(() => scope.stop())
+    // 只跳过通知动画和完成后的目录扫描。
+    t.mock.method(globalThis, 'setTimeout', () => 1)
+    scope.run(initDownloadManager)
+    local.updateDownloadList([song(101), song(102), song(102)])
+    await flush()
+    assert.equal(local.downloadList.length, 2)
+    local.downloadList.shift()
+    await flush()
+    await resolve(101)
+    assert.equal(sent.length, 0)
+    local.isDownloading = false
+    await resolve(102)
+    assert.equal(sent.length, 0)
+    local.isDownloading = true
+    await flush()
+    assert.equal(sent.length, 1)
+    assert.deepEqual(sent[0], {
+      id: 102, name: '歌102', artists: ['歌手102'], album: '专辑102',
+      url: 'https://example.org/102', type: 'flac', source: 'netease', coverUrl: null,
+      lyrics: { id: 102, lrc: '歌词102', tlyric: null, romalrc: null },
+    })
+    local.isDownloading = false
+    await flush()
+    local.updateDownloadList(song(103))
+    await flush()
+    assert.equal(local.isDownloading, false)
+    local.isDownloading = true
+    await flush()
+    local.downloadList.shift()
+    await flush()
+    assert.deepEqual(controls, ['pause', 'resume', 'cancel'])
+    assert.equal(urls.has(103), false)
+    done()
+    await flush()
+    await resolve(103)
+    local.downloadList = []
+    await flush()
+    assert.equal(local.isDownloading, false)
+    local.updateDownloadList(song(104))
+    await flush()
+    done()
+    await flush()
+    await resolve(104)
+    assert.deepEqual(sent.map(item => item.id), [102, 103, 104])
+    done()
+    await flush()
+    assert.equal(local.downloadList.length, 0)
+    assert.equal(local.isDownloading, false)
+    windowApi.requestTrustedResource = async ({ url }) => url.endsWith('/song/new')
+      ? { code: 0, data: { sourceUrl: 'https://example.org/song.wav', lyricUrl: 'https://example.org/new.lrc' } }
+      : '歌词'
+    local.updateDownloadList({ id: 'siren:new', sourceId: 'new', source: 'siren', name: '新歌', artists: ['歌手'] })
+    await flush()
+    assert.equal(sent.at(-1).type, 'wav')
+    assert.equal(sent.at(-1).lyrics.lrc, '歌词')
+    assert.deepEqual(sent.at(-1).artists, ['歌手'])
+    done()
+    await flush()
+    assert.equal(local.isDownloading, false)
+  })
 })

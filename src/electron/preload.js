@@ -38,9 +38,6 @@ function beforeQuit(callback) {
 function exitApp(playlist) {
     ipcRenderer.send('exit-app', playlist)
 }
-function startDownload() {
-    ipcRenderer.send('download-start')
-}
 function download(url) {
     ipcRenderer.send('download', url)
 }
@@ -289,7 +286,6 @@ contextBridge.exposeInMainWorld('windowApi', {
     toRegister,
     beforeQuit,
     exitApp,
-    startDownload,
     download,
     downloadNext,
     downloadProgress,

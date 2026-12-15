@@ -1,14 +1,13 @@
 <script setup>
-  import { computed, ref, onUnmounted } from 'vue'
+  import { computed, ref, onUnmounted, watch } from 'vue'
   import VueSlider from 'vue-slider-component'
   import { usePlayerStore } from '../store/playerStore'
   import { useLocalStore } from '../store/localStore'
-  import { initDownloadManager } from '../utils/downloadManager'
   import { storeToRefs } from 'pinia'
   import { getSongDisplayName } from '../utils/songName'
   
   const localStore = useLocalStore()
-  const { isFirstDownload, isDownloading, downloadList } = storeToRefs(localStore)
+  const { isDownloading, downloadList } = storeToRefs(localStore)
   const playerStore = usePlayerStore()
   const { showSongTranslation } = storeToRefs(playerStore)
   const progress = ref(0)
@@ -24,8 +23,7 @@
     }
   })
   
-  // 确保下载管理器已初始化
-  initDownloadManager()
+  watch(() => downloadList.value[0], () => { progress.value = 0 })
   
   // 只注册进度回调（UI相关）
   const removeDownloadProgressListener = windowApi.downloadProgress((event, value) => {
@@ -36,34 +34,11 @@
     removeDownloadProgressListener?.()
   })
 
-  const changeState = (flag) => {
-      if(flag && !isDownloading.value) {
-        isDownloading.value = true
-        windowApi.downloadResume()
-        if(isFirstDownload.value && downloadList.value.length != 0) {
-          windowApi.startDownload()
-          isFirstDownload.value = false
-        }
-      }
-      if(!flag && isDownloading.value) {
-        isDownloading.value = false
-        windowApi.downloadPause()
-      }
-  }
-  const deleteItem = (index) => {
-    if(index != 0) downloadList.value.splice(index, 1)
-    else {
-      if(!isDownloading.value) {
-        downloadList.value.splice(0, 1)
-      }
-      windowApi.downloadCancel()
-    }
-  }
+  const changeState = flag => { isDownloading.value = flag }
+  const deleteItem = index => { downloadList.value.splice(index, 1) }
   const downloadClear = () => {
-    changeState(false)
+    isDownloading.value = false
     downloadList.value = []
-    isFirstDownload.value = true
-    windowApi.downloadCancel()
   }
 </script>
 

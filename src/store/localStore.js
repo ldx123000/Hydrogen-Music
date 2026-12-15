@@ -15,8 +15,8 @@ const createLookupIndexState = () => ({
 export const useLocalStore = defineStore('localStore', {
     state: () => {
         return {
-            isFirstDownload: true,
-            isDownloading: false,
+            // 恢复旧队列时先等待用户操作，追加歌曲会开始下载，手动暂停后则保持暂停。
+            isDownloading: null,
             downloadList: [],
             downloadedFolderSettings: null,
             downloadedMusicFolder: null,
@@ -39,17 +39,15 @@ export const useLocalStore = defineStore('localStore', {
     actions: {
         updateDownloadList(list) {
             if(!this.downloadedFolderSettings) {noticeOpen("请先在设置中设置下载目录", 2);return}
-            const ids = new Set()
-            this.downloadList = this.downloadList.concat(list).filter(song => {
+            const wasEmpty = this.downloadList.length === 0
+            const ids = new Set(this.downloadList.map(song => String(song.id)))
+            for (const song of Array.isArray(list) ? list : [list]) {
                 const id = String(song.id)
-                if (ids.has(id)) return false
+                if (ids.has(id)) continue
                 ids.add(id)
-                return true
-            })
-            if(!this.isDownloading && this.isFirstDownload) {
-                windowApi.startDownload()
-                this.isFirstDownload = false
+                this.downloadList.push(song)
             }
+            if ((wasEmpty || this.isDownloading === null) && this.downloadList.length) this.isDownloading = true
             noticeOpen('已添加到下载列表', 2)
         },
         updateLookupIndex(type, indexData = {}) {

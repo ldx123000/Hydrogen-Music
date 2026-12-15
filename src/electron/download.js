@@ -15,8 +15,7 @@ const moduleState = {
   initialized: false,
   win: null,
   isClose: false,
-  currentDownloadItem: null,
-  pendingDownloadContext: null,
+  download: null,
 }
 
 function getActiveWindow() {
@@ -215,61 +214,47 @@ module.exports = function registerMusicDownload(win) {
   moduleState.initialized = true
   const settingsStore = new Store({ name: 'settings' })
 
+  // 同一时刻只处理队首。准备路径和 Chromium 创建下载项期间也能暂停或取消。
+  function finish(error) {
+    moduleState.download = null
+    updateWindowProgress(-1)
+    if (error) sendToRenderer('download-error', error)
+    if (!moduleState.isClose) sendToRenderer('download-next')
+  }
+
   ipcMain.on('download-resume', () => {
-    if (!moduleState.currentDownloadItem) return
-    try { moduleState.currentDownloadItem.resume() } catch (_) {}
+    const task = moduleState.download
+    if (!task || task.cancelled) return
+    task.paused = false
+    task.item?.resume()
   })
+
+  function cancel() {
+    const task = moduleState.download
+    if (!task) return
+    task.cancelled = true
+    task.item?.cancel()
+  }
 
   ipcMain.on('download-pause', (_event, close) => {
-    if (!moduleState.currentDownloadItem) return
-    if (close == 'shutdown') {
+    if (close === 'shutdown') {
       moduleState.isClose = true
-      try { moduleState.currentDownloadItem.cancel() } catch (_) {}
-      return
+      return cancel()
     }
-    try { moduleState.currentDownloadItem.pause() } catch (_) {}
+    const task = moduleState.download
+    if (!task || task.cancelled) return
+    task.paused = true
+    task.item?.pause()
   })
-
-  ipcMain.on('download-cancel', () => {
-    if (!moduleState.currentDownloadItem) return
-    try { moduleState.currentDownloadItem.cancel() } catch (_) {}
-  })
+  ipcMain.on('download-cancel', cancel)
 
   ipcMain.on('download', async (_event, args = {}) => {
     const parsedDownloadUrl = parseSafeRemoteUrl(args.url)
-    if (!parsedDownloadUrl) {
-      sendToRenderer('download-error', 'invalidDownloadUrl')
-      sendToRenderer('download-next')
-      return
-    }
-
+    if (!parsedDownloadUrl) return finish('invalidDownloadUrl')
     const local = settingsStore.get('settings.local')
-    if (!local?.downloadFolder) {
-      sendToRenderer('download-error', 'noSavePath')
-      sendToRenderer('download-next')
-      return
-    }
+    if (!local?.downloadFolder) return finish('noSavePath')
 
-    let resolvedSavePath
-    try {
-      resolvedSavePath = await prepareDownloadDestination(args, local)
-    } catch (error) {
-      console.error('无法创建下载路径:', error)
-      sendToRenderer('download-error', 'downloadPathUnavailable')
-      sendToRenderer('download-next')
-      return
-    }
-
-    const activeWin = getActiveWindow()
-    if (!activeWin || activeWin.isDestroyed?.() || !activeWin.webContents || activeWin.webContents.isDestroyed?.()) {
-      moduleState.pendingDownloadContext = null
-      sendToRenderer('download-error', 'downloadWindowUnavailable')
-      sendToRenderer('download-next')
-      return
-    }
-
-    moduleState.pendingDownloadContext = {
-      resolvedSavePath,
+    const task = {
       saveLyricFile: local.downloadSaveLyricFile,
       fileName: args.name,
       lyrics: args.lyrics,
@@ -277,21 +262,42 @@ module.exports = function registerMusicDownload(win) {
       artists: args.artists,
       album: args.album,
     }
-    activeWin.webContents.downloadURL(parsedDownloadUrl.toString())
+    moduleState.download = task
+    try {
+      task.resolvedSavePath = await prepareDownloadDestination(args, local)
+    } catch (error) {
+      console.error('无法创建下载路径:', error)
+      return finish('downloadPathUnavailable')
+    }
+    if (task.cancelled) return finish()
+    const activeWin = getActiveWindow()
+    if (!activeWin || activeWin.isDestroyed?.() || activeWin.webContents.isDestroyed?.()) {
+      return finish('downloadWindowUnavailable')
+    }
+
+    try {
+      activeWin.webContents.downloadURL(parsedDownloadUrl.toString())
+    } catch (error) {
+      console.error('无法启动下载:', error)
+      finish('downloadStartFailed')
+    }
   })
 
-  win.webContents.session.on('will-download', (_event, item) => {
-    const currentDownload = moduleState.pendingDownloadContext
-    if (!currentDownload) return
-    moduleState.pendingDownloadContext = null
-    moduleState.currentDownloadItem = item
-    item.setSavePath(currentDownload.resolvedSavePath)
-    if (currentDownload.coverUrl) currentDownload.coverPromise = fetchDownloadCover(currentDownload.coverUrl)
+  win.webContents.session.on('will-download', (event, item) => {
+    const task = moduleState.download
+    if (!task?.resolvedSavePath || task.item) return
+    if (task.cancelled) {
+      event.preventDefault()
+      return finish()
+    }
+    task.item = item
+    item.setSavePath(task.resolvedSavePath)
+    if (task.coverUrl) task.coverPromise = fetchDownloadCover(task.coverUrl)
     let lastProgress
     item.on('updated', (_updatedEvent, state) => {
+      if (task.cancelled || task.paused) return
       if (state === 'interrupted') {
-        // setSavePath 只在 will-download 中有效。断点续传必须沿用原来的文件。
-        item.resume()
+        if (item.canResume()) item.resume()
         return
       }
       const total = item.getTotalBytes()
@@ -303,19 +309,17 @@ module.exports = function registerMusicDownload(win) {
     })
 
     item.once('done', async (_doneEvent, state) => {
+      task.item = null
+      task.resolvedSavePath = null
       if (state === 'completed') {
         try {
-          await finalizeDownloadMetadata(item, currentDownload)
+          await finalizeDownloadMetadata(item, task)
         } catch (error) {
           console.warn('处理下载元数据失败:', error)
         }
-      } else {
-        console.log(`Download failed: ${state}`)
       }
-
-      updateWindowProgress(-1)
-      if (moduleState.currentDownloadItem === item) moduleState.currentDownloadItem = null
-      if (!moduleState.isClose) sendToRenderer('download-next')
+      finish(state === 'interrupted' ? 'downloadInterrupted' : null)
     })
+    if (task.paused) item.pause()
   })
 }

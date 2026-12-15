@@ -1,193 +1,135 @@
-// 全局下载管理器初始化
+import { watch } from 'vue'
 import { useLocalStore } from '../store/localStore'
 import { usePlayerStore } from '../store/playerStore'
-import { storeToRefs } from 'pinia'
 import { getSirenLyricText, getSirenSong } from '../api/siren'
 import { noticeOpen } from './dialog'
 import { scanMusic } from './locaMusic'
-import { getPreferredQuality } from './quality'
 import { resolveTrackWithMatchedFallback } from './musicUrlResolver'
 import { getSirenAudioExtension, getSirenSourceId, SIREN_SOURCE } from './siren'
 import { getLyricWithCloudFallback } from './player/lyricFallback'
+import { getLyricText } from './player/lyricPayload'
 
-let isInitialized = false
+async function downloadLyrics(item, sirenId) {
+    try {
+        if (sirenId) {
+            const text = item.lyricUrl ? await getSirenLyricText(item.lyricUrl) : ''
+            return { id: sirenId, lrc: text || null, tlyric: null, romalrc: null }
+        }
+        const lyric = await getLyricWithCloudFallback(item)
+        return {
+            id: item.id,
+            lrc: getLyricText(lyric?.lrc) || null,
+            tlyric: getLyricText(lyric?.tlyric) || null,
+            romalrc: getLyricText(lyric?.romalrc) || null,
+        }
+    } catch (error) {
+        console.warn('下载歌词失败，继续下载音频:', error)
+        return null
+    }
+}
 
-export const initDownloadManager = () => {
-    if (isInitialized) return
-    
-    const localStore = useLocalStore()
-    const playerStore = usePlayerStore()
-    const { downloadList, isDownloading, isFirstDownload } = storeToRefs(localStore)
-    const { quality } = storeToRefs(playerStore)
-    
-    let currentIndex = -1
-
-    const getItemArtists = item => {
-        if (Array.isArray(item?.ar)) return item.ar.map(artist => artist?.name).filter(Boolean)
-        if (Array.isArray(item?.artists)) return item.artists.map(artist => artist?.name || artist).filter(Boolean)
-        return []
+async function prepareDownload(item, quality) {
+    let track, lyrics
+    const sirenId = item.source === SIREN_SOURCE ? getSirenSourceId(item) : ''
+    if (item.source === SIREN_SOURCE) {
+        if (!sirenId) throw new Error('缺少塞壬歌曲 ID')
+        const detail = await getSirenSong(sirenId)
+        const url = detail?.sourceUrl || item.streamUrl || item.sourceUrl
+        if (!url) throw new Error('缺少塞壬歌曲地址')
+        item.streamUrl = item.sourceUrl = url
+        if (detail?.lyricUrl) item.lyricUrl = detail.lyricUrl
+        track = { url, type: getSirenAudioExtension(url), source: SIREN_SOURCE }
+        lyrics = await downloadLyrics(item, sirenId)
+    } else {
+        // 普通歌曲的地址和歌词互不依赖，下载前仍需等音频格式探测完成。
+        const lyricRequest = downloadLyrics(item)
+        track = await resolveTrackWithMatchedFallback(item, quality, { waitForMatchedMetadata: true })
+        if (!track?.url) throw new Error('缺少歌曲下载地址')
+        lyrics = await lyricRequest
     }
 
-    const downloadSirenTrack = async item => {
-        try {
-            const sourceId = getSirenSourceId(item)
-            if (!sourceId) throw new Error('缺少塞壬歌曲 ID')
-
-            const songData = await getSirenSong(sourceId)
-            const streamUrl = songData?.sourceUrl || item?.streamUrl || item?.sourceUrl || ''
-            const lyricUrl = songData?.lyricUrl || item?.lyricUrl || ''
-
-            if (!streamUrl) throw new Error('该歌曲无法下载')
-
-            if (streamUrl) {
-                item.streamUrl = streamUrl
-                item.sourceUrl = streamUrl
-            }
-            if (lyricUrl) item.lyricUrl = lyricUrl
-
-            let lyricPayload = null
-            try {
-                const lyricText = lyricUrl ? await getSirenLyricText(lyricUrl) : ''
-                lyricPayload = {
-                    id: sourceId,
-                    lrc: lyricText || null,
-                    tlyric: null,
-                    romalrc: null,
-                }
-            } catch (_) {
-                lyricPayload = null
-            }
-
-            const coverUrl = item.coverUrl || item?.al?.picUrl || null
-            const artists = getItemArtists(item)
-            const album = item?.al?.name || item?.album?.name || item?.album?.title || item?.album || null
-
-            windowApi.download({
-                url: streamUrl,
-                name: item?.name,
-                type: getSirenAudioExtension(streamUrl),
-                id: item?.id || `siren:${sourceId}`,
-                source: SIREN_SOURCE,
-                lyrics: lyricPayload,
-                coverUrl,
-                artists,
-                album,
-            })
-        } catch (error) {
-            console.error('塞壬歌曲下载失败:', error)
-            noticeOpen("该歌曲无法下载！", 2)
-            downloadList.value.splice(currentIndex, 1)
-            downNext()
-        }
+    const artists = Array.isArray(item.ar) ? item.ar : item.artists
+    return {
+        url: track.url,
+        name: item.name,
+        type: track.type,
+        id: item.id ?? 'siren:' + sirenId,
+        source: track.source || 'netease',
+        lyrics,
+        coverUrl: item.coverUrl || item.al?.picUrl || null,
+        artists: Array.isArray(artists) ? artists.map(artist => typeof artist === 'string' ? artist : artist?.name).filter(Boolean) : [],
+        album: item.al?.name || item.album?.name || item.album?.title || (typeof item.album === 'string' ? item.album : null),
     }
-    
-    const download = async () => {
-        if (currentIndex < 0 || currentIndex >= downloadList.value.length) return
+}
 
-        const currentItem = downloadList.value[currentIndex] || {}
-        if (currentItem.source === SIREN_SOURCE) {
-            await downloadSirenTrack(currentItem)
-            return
-        }
+export function initDownloadManager() {
+    const store = useLocalStore()
+    const player = usePlayerStore()
+    let active = null
+    let refreshTimer
 
-        const id = currentItem.id
-        try {
-            const preferredQuality = getPreferredQuality(quality.value)
-            const trackInfo = await resolveTrackWithMatchedFallback(currentItem, preferredQuality, {
-                id,
-                waitForMatchedMetadata: true,
-            })
-            if (!trackInfo || !trackInfo.url) {
-                noticeOpen("该歌曲无法下载！", 2)
-                downloadList.value.splice(currentIndex, 1)
-                downNext()
+    function finish(task) {
+        active = null
+        // 已发给主进程的任务必须等取消完成，旧回调不能移除下一首。
+        if (task.cancelled || store.downloadList[0] !== task.item) return syncQueue()
+        store.downloadList.shift()
+        if (store.downloadList.length) return
+
+        store.isDownloading = false
+        noticeOpen('全部下载完毕', 2)
+        refreshTimer = setTimeout(() => {
+            if (!store.downloadedFolderSettings) return
+            noticeOpen('正在刷新下载目录...', 2)
+            refreshTimer = setTimeout(() => scanMusic({ type: 'downloaded', refresh: true }), 500)
+        }, 1500)
+    }
+
+    function syncQueue() {
+        const item = store.downloadList[0]
+        if (!item) store.isDownloading = false
+        if (active?.cancelled) return
+        if (active && active.item !== item) {
+            if (active.sent) {
+                active.cancelled = true
+                windowApi.downloadCancel()
                 return
             }
-
-            // 获取歌词（不阻塞音频下载；即使失败也继续）
-            let lyricPayload = null
-            try {
-                const lyr = await getLyricWithCloudFallback(currentItem)
-                lyricPayload = {
-                    id,
-                    lrc: lyr && lyr.lrc && lyr.lrc.lyric ? lyr.lrc.lyric : null,
-                    tlyric: lyr && lyr.tlyric && lyr.tlyric.lyric ? lyr.tlyric.lyric : null,
-                    romalrc: lyr && lyr.romalrc && lyr.romalrc.lyric ? lyr.romalrc.lyric : null,
-                }
-            } catch (_) {
-                // ignore lyric fetch errors
-            }
-
-            // 提取封面地址（优先专用 coverUrl，其次专辑图 al.picUrl）
-            const item = downloadList.value[currentIndex] || {}
-            const coverUrl = item.coverUrl || (item.al && item.al.picUrl) || null
-            const artists = Array.isArray(item.ar) ? item.ar.map(a => a && a.name ? a.name : '') : []
-            const album = (item.al && item.al.name) || (item.album && item.album.name) || null
-
-            const fileObj = {
-                url: trackInfo.url,
-                name: item.name,
-                type: trackInfo.type,
-                id,
-                source: trackInfo.source === 'matched-source' ? 'matched-source' : 'netease',
-                lyrics: lyricPayload,
-                coverUrl,
-                artists,
-                album,
-            }
-            windowApi.download(fileObj)
-        } catch (error) {
-            console.error('歌曲下载解析失败:', error)
-            noticeOpen("该歌曲无法下载！", 2)
-            downloadList.value.splice(currentIndex, 1)
-            downNext()
+            active = null
         }
-    }
-
-    const downNext = () => {
-        if(downloadList.value.length != 0) {
-            download()
-        } else {
-            isDownloading.value = false
-            currentIndex = -1
-            downloadList.value = []
-            isFirstDownload.value = true
-            noticeOpen("全部下载完毕", 2)
-            
-            // 下载完成后自动刷新下载目录
-            setTimeout(() => {
-                if (localStore.downloadedFolderSettings) {
-                    noticeOpen("正在刷新下载目录...", 2)
-                    // 延迟一点时间再扫描，确保用户能看到"全部下载完毕"的提示
-                    setTimeout(() => {
-                        scanMusic({type:'downloaded', refresh:true})
-                    }, 500)
-                }
-            }, 1500) // 延迟1.5秒确保文件系统更新完成
-        }
-    }
-
-    // 注册全局下载回调
-    windowApi.downloadNext(() => {
-        if(isDownloading.value && downloadList.value.length != 0) {
-            downloadList.value.splice(currentIndex, 1)
-            downNext()
-        } else {
-            if(downloadList.value.length != 0) {
-                isDownloading.value = true
-                currentIndex = 0
-                download()
-            }
-        }
-    })
-
-    windowApi.downloadError(code => {
-        if (code == 'noSavePath') {
-            noticeOpen('请先在设置中设置下载目录', 2)
+        if (active?.sent) {
+            if (store.isDownloading) windowApi.downloadResume()
+            else windowApi.downloadPause()
             return
         }
-        noticeOpen('下载失败', 2)
+        if (!store.isDownloading) return
+        if (active) {
+            if (active.file) {
+                active.sent = true
+                windowApi.download(active.file)
+            }
+            return
+        }
+
+        clearTimeout(refreshTimer)
+        const task = { item }
+        active = task
+        prepareDownload(item, player.quality).then(file => {
+            if (active !== task) return
+            task.file = file
+            syncQueue()
+        }).catch(error => {
+            if (active !== task || store.downloadList[0] !== item) return
+            console.error('歌曲下载失败:', error)
+            noticeOpen('该歌曲无法下载！', 2)
+            finish(task)
+        })
+    }
+
+    windowApi.downloadNext(() => {
+        if (active?.sent) finish(active)
     })
-    
-    isInitialized = true
+    windowApi.downloadError(code => {
+        noticeOpen(code === 'noSavePath' ? '请先在设置中设置下载目录' : '下载失败', 2)
+    })
+    watch([() => store.downloadList[0], () => store.isDownloading], syncQueue, { immediate: true })
 }
