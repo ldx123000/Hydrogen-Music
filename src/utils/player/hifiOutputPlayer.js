@@ -1,3 +1,5 @@
+import { takeAudioBuffer } from './audioBuffer'
+
 function clampVolume(value) {
     const volume = Number(value)
     if (!Number.isFinite(volume)) return 0
@@ -29,17 +31,6 @@ function getAnalyserAudioContext() {
     if (!AudioContextCtor) throw new Error('Web Audio API 不可用')
     sharedAnalyserAudioContext = new AudioContextCtor()
     return sharedAnalyserAudioContext
-}
-
-function toArrayBuffer(payload) {
-    if (payload instanceof ArrayBuffer) return payload
-    if (ArrayBuffer.isView(payload)) {
-        return payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
-    }
-    if (payload && payload.type === 'Buffer' && Array.isArray(payload.data)) {
-        return new Uint8Array(payload.data).buffer
-    }
-    throw new Error('音频二进制数据格式不可用')
 }
 
 function hasHifiOutputApi() {
@@ -416,8 +407,10 @@ class HifiOutputPlayer {
         this._analyserContext = context
         if (context.state === 'suspended') await context.resume().catch(() => {})
 
-        const audioData = toArrayBuffer(await this._readAnalyserAudioBuffer())
-        const decodedBuffer = await context.decodeAudioData(audioData.slice(0))
+        if (this._state === 'unloaded') return null
+        const audioData = await this._readAnalyserAudioBuffer()
+        if (this._state === 'unloaded') return null
+        const decodedBuffer = await context.decodeAudioData(takeAudioBuffer(audioData))
         if (this._state === 'unloaded') return null
 
         const volumeGain = context.createGain()

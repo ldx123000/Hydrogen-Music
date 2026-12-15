@@ -61,7 +61,7 @@ let disposeProgressTicker = null
 let disposeVideoTicker = null
 let playerExternalBridgeInitialized = false
 let gaplessPreload = null
-let gaplessPreloadToken = 0
+let pendingGaplessPreload = null
 const GAPLESS_PRELOAD_MAX_AGE_MS = 15 * 60 * 1000
 const GAPLESS_PRELOAD_IDLE_TIMEOUT_MS = 1500
 const GAPLESS_EARLY_START_SECONDS = 0.85
@@ -84,7 +84,6 @@ let pendingPlaybackAutoplay = false
 let streamRecoveryKey = ''
 let streamRecoveryAttempts = 0
 let pendingShuffledCycle = null
-let pendingShuffledCycleSignature = ''
 let onlinePlaybackSnapshot = null
 let intelligenceModeLoading = false
 let intelligenceSourceSnapshot = null
@@ -365,25 +364,29 @@ function getActivePlaybackQueue() {
     }
 }
 
-const shuffleCycleSignature = computed(() => JSON.stringify(songList.value?.map(song => normalizePlayerSongId(song?.id)) || []))
+// 随机队列的下标不同于原列表。重复 ID 按原来的 findIndex 语义取第一首。
+const songIndexes = computed(() => {
+    const indexes = new Map()
+    songList.value?.forEach((song, index) => {
+        const id = normalizePlayerSongId(song?.id)
+        if (id && !indexes.has(id)) indexes.set(id, index)
+    })
+    return indexes
+})
 
 function clearPendingShuffledCycle() {
     pendingShuffledCycle = null
-    pendingShuffledCycleSignature = ''
 }
 
 function getNextShuffledCycle() {
-    const sourceList = Array.isArray(songList.value) ? songList.value : []
-    const signature = shuffleCycleSignature.value
-    if (pendingShuffledCycle && pendingShuffledCycleSignature === signature) return pendingShuffledCycle
+    const source = songIndexes.value
+    if (pendingShuffledCycle?.source === source) return pendingShuffledCycle.songs
 
-    const nextCycle = createNextShuffledCycle(sourceList, shuffledList.value, {
+    const songs = createNextShuffledCycle(toRaw(songList.value) || [], toRaw(shuffledList.value), {
         currentSongId: songId.value,
     })
-
-    pendingShuffledCycle = nextCycle
-    pendingShuffledCycleSignature = signature
-    return pendingShuffledCycle
+    pendingShuffledCycle = { source, songs }
+    return songs
 }
 
 function commitNextShuffledCycle(nextCycle) {
@@ -457,7 +460,7 @@ function scheduleNextSongAssetPrefetch() {
 
 function clearGaplessPreload(invalidatePending = true) {
     const entry = gaplessPreload
-    if (invalidatePending) gaplessPreloadToken += 1
+    if (invalidatePending) pendingGaplessPreload = null
     if (!entry) return
 
     try { entry.howl?.unload?.() } catch (_) {}
@@ -703,7 +706,11 @@ export function preloadGaplessSongPlayback(song, options = {}) {
     }
 
     const preferredQuality = song?.type === 'local' || isSirenSong(song) ? '' : getPreferredQuality(options.quality ?? quality.value)
-    if (gaplessPreload?.key === key && gaplessPreload?.quality === preferredQuality && gaplessPreload?.howl?.state?.() !== 'unloaded') {
+    if (pendingGaplessPreload?.key === key && pendingGaplessPreload.quality === preferredQuality) {
+        return pendingGaplessPreload.promise
+    }
+    if (gaplessPreload?.quality === preferredQuality && isGaplessPreloadUsable(gaplessPreload, song)) {
+        pendingGaplessPreload = null
         return Promise.resolve(gaplessPreload)
     }
 
@@ -711,27 +718,31 @@ export function preloadGaplessSongPlayback(song, options = {}) {
         clearGaplessPreload()
     }
 
-    const token = ++gaplessPreloadToken
-    return runIdleTask(async () => {
+    const task = { key, quality: preferredQuality }
+    pendingGaplessPreload = task
+    const isCurrent = () => pendingGaplessPreload === task && gaplessPlayback.value
+    task.promise = runIdleTask(async () => {
         try {
-            if (token !== gaplessPreloadToken || !gaplessPlayback.value) return null
+            if (!isCurrent()) return null
 
             const shouldPreloadAlternative = song?.type !== 'local' && !isSirenSong(song) && hasAnyPlaybackAlternative(song)
             const playbackInfo = await resolveSongPlaybackInfo(song, {
                 quality: preferredQuality,
                 checkAvailability: shouldPreloadAlternative,
             })
-            if (token !== gaplessPreloadToken || !gaplessPlayback.value || !playbackInfo?.url) return null
+            if (!isCurrent() || !playbackInfo?.url) return null
             if (isMatchedSourcePlaybackInfo(playbackInfo)) {
                 clearGaplessPreload(false)
                 return null
             }
 
-            const nextHowl = markRaw(await createDecodedAudioPlayer(playbackInfo.url, {
+            const nextHowl = await createDecodedAudioPlayer(playbackInfo.url, {
                 localPath: playbackInfo.localPath,
-            }))
-            if (token !== gaplessPreloadToken || !gaplessPlayback.value) {
-                try { nextHowl.unload?.() } catch (_) {}
+                isCurrent,
+            })
+            if (!nextHowl) return null
+            if (!isCurrent()) {
+                nextHowl.unload()
                 return null
             }
             nextHowl.__hmExpectedDuration = getPlaybackDurationSeconds(playbackInfo, song.id)
@@ -745,7 +756,7 @@ export function preloadGaplessSongPlayback(song, options = {}) {
                 trackInfo: playbackInfo.trackInfo,
                 expectedDuration: nextHowl.__hmExpectedDuration,
                 source: playbackInfo.source || playbackInfo.trackInfo?.source || 'netease',
-                howl: nextHowl,
+                howl: markRaw(nextHowl),
                 createdAt: Date.now(),
             }
 
@@ -759,7 +770,10 @@ export function preloadGaplessSongPlayback(song, options = {}) {
     }, {
         timeout: GAPLESS_PRELOAD_IDLE_TIMEOUT_MS,
         fallbackDelay: 250,
+    }).finally(() => {
+        if (pendingGaplessPreload === task) pendingGaplessPreload = null
     })
+    return task.promise
 }
 
 function hasPrefetchedLyric(assets, song = null) {
@@ -911,8 +925,9 @@ watch(
         songId.value,
         quality.value,
         gaplessPlayback.value,
-        Array.isArray(songList.value) ? songList.value.length : 0,
-        Array.isArray(shuffledList.value) ? shuffledList.value.length : 0,
+        // 随机模式还需跟踪等长换歌和调整顺序，确保下一轮预取对应最新队列。
+        playMode.value == 3 ? songIndexes.value : songList.value?.length,
+        shuffledList.value?.length,
     ],
     () => {
         scheduleNextSongAssetPrefetch()
@@ -1158,8 +1173,8 @@ function captureOnlinePlaybackSnapshot(sourceSongs) {
 
 function buildPersistedPlaylistPayload() {
     const payload = {
-        songList: songList.value,
-        shuffledList: shuffledList.value,
+        songList: toRaw(songList.value),
+        shuffledList: toRaw(shuffledList.value),
         progress: getSafeCurrentSeek(),
         songId: songId.value,
         currentIndex: currentIndex.value,
@@ -1806,7 +1821,10 @@ export function play(url, autoplay, resumeSeek = null, options = {}) {
         return
     }
 
-    clearGaplessPreload()
+    // 播放地址解析期间，队列监听器可能已经开始预取下一首。
+    if (gaplessPreload && !isGaplessPreloadUsable(gaplessPreload, getNextButtonPlaybackCandidate()?.song)) {
+        clearGaplessPreload(false)
+    }
     preparePlaybackSwitch(null, true)
     const nextHowl = createPlaybackHowl(url)
     applyPlaybackDurationHints(nextHowl, { ...options, url })
@@ -1838,11 +1856,7 @@ export function startProgress(options = {}) {
 }
 
 function findSongIndexById(id) {
-    const list = Array.isArray(songList.value) ? songList.value : []
-    const targetId = id == null ? '' : String(id)
-    if (!targetId) return -1
-
-    return list.findIndex(song => song && String(song.id) === targetId)
+    return songIndexes.value.get(normalizePlayerSongId(id)) ?? -1
 }
 
 function getSongByIdOrIndex(id, index = currentIndex.value) {
@@ -1881,7 +1895,7 @@ export function setId(id, index) {
 }
 
 export function addToList(listType, songlist, listMeta = null, options = {}) {
-    const songs = options.normalized === true ? songlist : normalizeQueueSongs(songlist)
+    const songs = options.normalized === true ? songlist : normalizeQueueSongs(toRaw(songlist))
     const normalizedSongList = userStore.localOnlyMode ? songs.filter(song => song.type === 'local') : songs
     let listId = 'none'
     if (listType === 'rec') {
@@ -1927,12 +1941,19 @@ export function addLocalMusicTOList(listType, localMusicList, playId, playIndex)
         type: listType
     }
 
-    songList.value = localMusicHandle(localMusicList, false)
+    songList.value = localMusicHandle(toRaw(localMusicList), false)
     clearPendingShuffledCycle()
     syncWindowsTaskbarPlaybackState()
-    addSong(playId, playIndex, true, true)
+    playQueueSelection(playId, playIndex)
+}
+
+// 先确定选中歌曲和随机顺序，再保存一次完整队列。
+export function playQueueSelection(id, index) {
+    addSong(id, index, true)
+    if (playMode.value == 3) shuffleQueue(false)
     savePlaylist()
 }
+
 export function startLocalMusicVideo() {
     startMusicVideoSampling()
 }
@@ -2036,7 +2057,6 @@ export function addSong(id, index, autoplay, isLocal) {
     const playbackRequest = beginPendingPlayback(id, autoplay)
     clearActivePlaybackForSongSwitch()
     syncWindowsTaskbarPlaybackState()
-    scheduleNextSongAssetPrefetch()
 
     // 切歌时清理视频状态（新的统一视频检查函数会处理加载）
     unloadMusicVideo()
@@ -2456,14 +2476,11 @@ export async function changePlayMode() {
 }
 
 export function playAll(listType, list, listMeta = null) {
-    if (playMode.value == 3) {
-        addToList(listType, list, listMeta)
-        setShuffledList(true)
-        addSong(shuffledList.value[0].id, 0, true)
-    } else {
-        addToList(listType, list, listMeta)
-        addSong(songList.value[0].id, 0, true)
-    }
+    addToList(listType, list, listMeta, { persist: false })
+    if (playMode.value == 3) shuffleQueue(true)
+    const first = playMode.value == 3 ? shuffledList.value[0] : songList.value[0]
+    if (first) addSong(first.id, 0, true)
+    savePlaylist()
 }
 
 async function playIntelligenceList(list, listMeta = null, options = {}) {
@@ -2698,14 +2715,18 @@ async function startIntelligencePlayback(options = {}) {
     }
 }
 
-export function setShuffledList(isplayAll) {
+function shuffleQueue(isPlayAll) {
     clearPendingShuffledCycle()
-    shuffledList.value = createShuffledList(songList.value, {
-        isPlayAll: isplayAll,
+    shuffledList.value = createShuffledList(toRaw(songList.value), {
+        isPlayAll,
         currentSongId: songId.value,
-        currentSong: getCurrentSong(),
+        currentSong: toRaw(getCurrentSong()),
     })
     shuffleIndex.value = 0
+}
+
+export function setShuffledList(isPlayAll) {
+    shuffleQueue(isPlayAll)
     savePlaylist()
 }
 

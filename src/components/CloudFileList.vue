@@ -3,7 +3,7 @@
   import { formatTime } from '../utils/time'
   import { dialogOpen, noticeOpen } from '../utils/dialog'
   import { deleteCloudSong } from '../api/cloud'
-  import { addSong, setShuffledList } from '../utils/player/lazy'
+  import { playQueueSelection } from '../utils/player/lazy'
   import { getSongCoverUrl, withCoverParam } from '../utils/coverBackdrop'
   import { markCloudDiskSong } from '../utils/player/lyricFallback'
   import { usePlayerStore } from '../store/playerStore'
@@ -29,83 +29,58 @@
   const playerStore = usePlayerStore()
   const localStore = useLocalStore()
 
-  const selectedSongIds = ref([])
-  const visibleItems = computed(() => Array.isArray(props.items) ? props.items : [])
-  const hasSelection = computed(() => selectedSongIds.value.length != 0)
+  const selectedSongIds = ref(new Set())
+  const rows = computed(() => {
+    if (!Array.isArray(props.items)) return []
+    return props.items.map((item, index) => {
+      const songId = String(item?.simpleSong?.id ?? '')
+      const title = item?.songName || item?.simpleSong?.name || item?.fileName || '未知文件'
+      const fileName = String(item?.fileName || '').trim()
+      return {
+        item,
+        songId,
+        key: String(item?.simpleSong?.id || item?.id || item?.songId || item?.fileName || `cloud-${index}`),
+        title,
+        secondaryName: fileName && fileName !== String(title).trim() ? `(${fileName})` : '',
+        cover: withCoverParam(getSongCoverUrl(item?.simpleSong), 90),
+        time: formatTime(item.addTime, 'YYYY-MM-DD HH:mm:ss'),
+        size: `${(Number(item?.fileSize || 0) / 1024 / 1024).toFixed(1)}MB`,
+      }
+    })
+  })
+  const hasSelection = computed(() => selectedSongIds.value.size != 0)
   const emptyTitle = computed(() => `${props.categoryName || '当前分类'}暂无文件`)
 
   watch(() => props.categoryKey, () => {
     clearSelect()
   })
 
-  watch(visibleItems, (items) => {
-    const visibleSongIds = new Set(items.map(item => getSongId(item)).filter(Boolean))
-    selectedSongIds.value = selectedSongIds.value.filter(id => visibleSongIds.has(id))
-  }, { immediate: true })
+  watch(rows, items => {
+    if (!hasSelection.value) return
+    const visibleSongIds = new Set(items.map(row => row.songId))
+    for (const id of selectedSongIds.value) {
+      if (!visibleSongIds.has(id)) selectedSongIds.value.delete(id)
+    }
+  })
 
-  function getSongId(item) {
-    const songId = item?.simpleSong?.id
-    return songId === undefined || songId === null || songId === '' ? '' : String(songId)
-  }
-
-  function canSelectItem(item) {
-    return !!getSongId(item)
-  }
-
-  function isSelected(item) {
-    const songId = getSongId(item)
-    return !!songId && selectedSongIds.value.includes(songId)
-  }
-
-  function getItemKey(item, index) {
-    return String(item?.simpleSong?.id || item?.id || item?.songId || item?.fileName || `cloud-${index}`)
-  }
-
-  function getItemCover(item) {
-    return withCoverParam(getSongCoverUrl(item?.simpleSong), 90)
-  }
-
-  function getItemTitle(item) {
-    return item?.songName || item?.simpleSong?.name || item?.fileName || '未知文件'
-  }
-
-  function getItemSecondaryName(item) {
-    const fileName = String(item?.fileName || '').trim()
-    const title = String(getItemTitle(item) || '').trim()
-    if (!fileName || fileName == title) return ''
-    return `(${fileName})`
-  }
-
-  function getItemFileSize(item) {
-    const fileSize = Number(item?.fileSize || 0)
-    return `${(fileSize / 1024 / 1024).toFixed(1)}MB`
-  }
-
-  function fileEdit(item) {
-    const songId = getSongId(item)
+  function fileEdit(songId) {
     if (!songId) return
 
-    const targetIndex = selectedSongIds.value.findIndex(id => id == songId)
-    if (targetIndex == -1) {
-      selectedSongIds.value.push(songId)
-      return
-    }
-
-    selectedSongIds.value.splice(targetIndex, 1)
+    if (!selectedSongIds.value.delete(songId)) selectedSongIds.value.add(songId)
   }
 
   function clearSelect() {
-    selectedSongIds.value = []
+    selectedSongIds.value.clear()
   }
 
   function getSelectedSongs() {
-    return visibleItems.value
-      .filter(item => selectedSongIds.value.includes(getSongId(item)))
+    return rows.value
+      .filter(row => selectedSongIds.value.has(row.songId))
       .map(getPlayableCloudSong)
       .filter(Boolean)
   }
 
-  function getPlayableCloudSong(item) {
+  function getPlayableCloudSong({ item }) {
     return markCloudDiskSong(item?.simpleSong, item)
   }
 
@@ -117,10 +92,10 @@
   }
 
   function deleteFile(flag) {
-    if (!flag || selectedSongIds.value.length == 0) return
+    if (!flag || selectedSongIds.value.size == 0) return
 
     const params = {
-      id: selectedSongIds.value.join(','),
+      id: Array.from(selectedSongIds.value).join(','),
     }
 
     deleteCloudSong(params).then(result => {
@@ -140,49 +115,44 @@
     dialogOpen('确认删除', '您确定要从云盘中删除歌曲吗？', deleteFile)
   }
 
-  function addTime(time) {
-    return formatTime(time, 'YYYY-MM-DD HH:mm:ss')
-  }
-
-  async function play(item) {
-    const songId = getSongId(item)
+  async function play(songId) {
     if (!songId) return
 
-    const playableItems = visibleItems.value.filter(entry => canSelectItem(entry))
-    const playIndex = playableItems.findIndex(entry => getSongId(entry) == songId)
+    const playableItems = rows.value.filter(row => row.songId)
+    const playIndex = playableItems.findIndex(row => row.songId === songId)
     if (playIndex == -1) return
 
     playerStore.songList = playableItems.map(getPlayableCloudSong).filter(Boolean)
-    await addSong(songId, playIndex, true)
-    if (playerStore.playMode == 3) await setShuffledList()
+    await playQueueSelection(songId, playIndex)
   }
 </script>
 
 <template>
   <div class="file-container">
     <div class="file-list" :class="{ 'file-list-selected': hasSelection }">
-      <template v-if="visibleItems.length">
-        <div class="list-item" @dblclick="play(item)" v-for="(item, index) in visibleItems" :key="getItemKey(item, index)">
+      <template v-if="rows.length">
+        <div v-for="row in rows" :key="row.key" v-memo="[row, selectedSongIds.has(row.songId)]"
+          class="list-item" @dblclick="play(row.songId)">
           <div class="item-info">
-            <div class="item-img" :class="{ disabled: !canSelectItem(item) }" @click="fileEdit(item)">
-              <img v-if="getItemCover(item)" v-lazy :src="getItemCover(item)" alt="">
+            <div class="item-img" :class="{ disabled: !row.songId }" @click="fileEdit(row.songId)">
+              <img v-if="row.cover" v-lazy :src="row.cover" alt="">
               <div v-else class="item-img-empty">NO COVER</div>
             </div>
             <div class="info">
-              <div class="item-name">{{ getItemTitle(item) }}
-                <span class="item-name2" v-if="getItemSecondaryName(item)">&nbsp;{{ getItemSecondaryName(item) }}</span>
+              <div class="item-name">{{ row.title }}
+                <span class="item-name2" v-if="row.secondaryName">&nbsp;{{ row.secondaryName }}</span>
               </div>
               <div class="item-other">
-                <span class="item-time">{{ addTime(item.addTime) }}</span>
-                <span class="item-size">{{ getItemFileSize(item) }}</span>
+                <span class="item-time">{{ row.time }}</span>
+                <span class="item-size">{{ row.size }}</span>
               </div>
             </div>
           </div>
           <div
-            v-if="canSelectItem(item)"
+            v-if="row.songId"
             class="item-check"
-            :class="{ 'item-check-selected': isSelected(item) }"
-            @click="fileEdit(item)"
+            :class="{ 'item-check-selected': selectedSongIds.has(row.songId) }"
+            @click="fileEdit(row.songId)"
           >
             <svg t="1671452723182" class="icon" viewBox="-150 -387 1798 1798" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="1965" width="200" height="200"><path d="M618.396098 1024L0 403.605854l140.862439-141.861464 477.533659 479.531708L1357.674146 0 1498.536585 140.862439l-880.140487 883.137561z" p-id="1966" fill="#ffffff"></path></svg>
           </div>

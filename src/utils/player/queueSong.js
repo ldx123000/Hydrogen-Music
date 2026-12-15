@@ -13,7 +13,8 @@ function cloneArray(value, mapper = item => item) {
 function pickDefined(source, keys) {
     const target = {}
     keys.forEach(key => {
-        if (!isBlankValue(source?.[key])) target[key] = source[key]
+        const value = source?.[key]
+        if (!isBlankValue(value)) target[key] = value
     })
     return target
 }
@@ -135,10 +136,9 @@ export function normalizeQueueSong(song) {
     assignIfMissing(normalized, 'duration', nestedSong?.duration ?? nestedSong?.dt)
     assignIfMissing(normalized, 'fee', nestedSong?.fee)
 
-    const artists = cloneArray(song.ar, normalizeArtist)
-    const fallbackArtists = cloneArray(song.artists || nestedSong?.ar || nestedSong?.artists, normalizeArtist)
+    let artists = cloneArray(song.ar, normalizeArtist)
+    if (!artists.length) artists = cloneArray(song.artists || nestedSong?.ar || nestedSong?.artists, normalizeArtist)
     if (artists.length > 0) normalized.ar = artists
-    else if (fallbackArtists.length > 0) normalized.ar = fallbackArtists
 
     const alternateArtists = cloneArray(song.artists, normalizeArtist)
     if (alternateArtists.length > 0) {

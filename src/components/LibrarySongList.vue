@@ -3,7 +3,7 @@ import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import { songTime } from '../utils/time'
-import { addToList, addSong, setShuffledList, addToNext, startMusic, pauseMusic } from '../utils/player/lazy'
+import { addToList, playQueueSelection, addToNext, startMusic, pauseMusic } from '../utils/player/lazy'
 import { useRouter } from 'vue-router'
 import { useUserStore } from '../store/userStore'
 import { useLibraryStore } from '../store/libraryStore'
@@ -19,7 +19,7 @@ const userStore = useUserStore()
 const libraryStore = useLibraryStore()
 const { libraryInfo } = storeToRefs(libraryStore)
 const playerStore = usePlayerStore()
-const { songId, playMode, playing, showSongTranslation } = storeToRefs(playerStore)
+const { songId, playing, showSongTranslation } = storeToRefs(playerStore)
 const otherStore = useOtherStore()
 const props = defineProps({
     songlist: {
@@ -141,9 +141,8 @@ const play = async (song, index) => {
     }
     const targetQueueSongs = queueSongs.value || []
     const targetIndex = (targetQueueSongs || []).findIndex(item => item?.id == song.id)
-    await addToList(props.queueListType || router.currentRoute.value.name, targetQueueSongs, props.queueMeta || null)
-    await addSong(song.id, targetIndex >= 0 ? targetIndex : index, true)
-    if (playMode.value == 3) await setShuffledList()
+    await addToList(props.queueListType || router.currentRoute.value.name, targetQueueSongs, props.queueMeta || null, { persist: false })
+    await playQueueSelection(song.id, targetIndex >= 0 ? targetIndex : index)
 }
 
 const togglePlay = async (song, index) => {

@@ -12,6 +12,7 @@
   const router = useRouter()
   const playerStore = usePlayerStore()
   const { playing, progress, playMode, currentMusic, currentIndex, listInfo, songList, shuffledList, shuffleIndex, songId, widgetState, playlistWidgetShow, lyricShow, showSongTranslation } = storeToRefs(playerStore)
+  const queueItems = computed(() => songList.value?.slice() || [])
   const currentSong = computed(() => getIndexedSong(songList.value, currentIndex.value))
   const isIntelligenceMode = computed(() => listInfo.value?.type === 'intelligence')
 
@@ -115,7 +116,7 @@
       <div class="line"></div>
       <RecycleScroller
         class="playlist-widget-item"
-        :items="songList.slice(0, songList.length + 1)"
+        :items="queueItems"
         :item-size="36"
         key-field="id"
         v-slot="{ item, index }"

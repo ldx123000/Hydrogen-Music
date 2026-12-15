@@ -1,3 +1,5 @@
+import { takeAudioBuffer } from './audioBuffer'
+
 const DEFAULT_AUDIO_FETCH_TIMEOUT_MS = 45000
 
 let sharedAudioContext = null
@@ -14,24 +16,13 @@ function getAudioContext() {
     return sharedAudioContext
 }
 
-function toArrayBuffer(payload) {
-    if (payload instanceof ArrayBuffer) return payload
-    if (ArrayBuffer.isView(payload)) {
-        return payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
-    }
-    if (payload && payload.type === 'Buffer' && Array.isArray(payload.data)) {
-        return new Uint8Array(payload.data).buffer
-    }
-    throw new Error('音频二进制数据格式不可用')
-}
-
-async function fetchAudioArrayBuffer(url, options = {}) {
+async function fetchAudioData(url, options = {}) {
     if (options.localPath && windowApi?.readLocalAudioBuffer) {
-        return toArrayBuffer(await windowApi.readLocalAudioBuffer(options.localPath))
+        return windowApi.readLocalAudioBuffer(options.localPath)
     }
 
     if (windowApi?.requestAudioArrayBuffer) {
-        return toArrayBuffer(await windowApi.requestAudioArrayBuffer({
+        return windowApi.requestAudioArrayBuffer({
             url,
             option: {
                 timeout: DEFAULT_AUDIO_FETCH_TIMEOUT_MS,
@@ -39,7 +30,7 @@ async function fetchAudioArrayBuffer(url, options = {}) {
                     Accept: 'audio/*,*/*',
                 },
             },
-        }))
+        })
     }
 
     const response = await fetch(url, {
@@ -247,8 +238,9 @@ class WebAudioBufferPlayer {
 }
 
 export async function createDecodedAudioPlayer(url, options = {}) {
-    const audioContext = getAudioContext()
-    const audioData = await fetchAudioArrayBuffer(url, options)
-    const decodedBuffer = await audioContext.decodeAudioData(audioData.slice(0))
+    const audioData = await fetchAudioData(url, options)
+    if (options.isCurrent && !options.isCurrent()) return null
+    const decodedBuffer = await getAudioContext().decodeAudioData(takeAudioBuffer(audioData))
+    if (options.isCurrent && !options.isCurrent()) return null
     return new WebAudioBufferPlayer(decodedBuffer)
 }

@@ -50,6 +50,7 @@ export const startMusicVideo = lazyPlayerExport('startMusicVideo');
 export const unloadMusicVideo = lazyPlayerExport('unloadMusicVideo');
 export const loadMusicVideo = lazyPlayerExport('loadMusicVideo');
 export const addSong = lazyPlayerExport('addSong');
+export const playQueueSelection = lazyPlayerExport('playQueueSelection');
 export const syncCloudDiskSongsFromItems = lazyPlayerExport('syncCloudDiskSongsFromItems');
 export const setSongLevel = lazyPlayerExport('setSongLevel');
 export const getSongUrl = lazyPlayerExport('getSongUrl');
