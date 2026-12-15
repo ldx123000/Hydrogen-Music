@@ -26,25 +26,28 @@ function createLocalLibrary(cache, scan = scanLocalMusicTree) {
         if (!refresh) {
             if (pending && pending.length === roots.length && pending.every((root, i) => root === roots[i])) return
             active.delete(type)
-            const cached = readCache(cache, key, roots)
-            if (cached) return { ...cached, type }
         }
+        const cached = readCache(cache, key, roots)
+        if (!refresh && cached) return { ...cached, type }
 
         const request = [...roots]
         active.set(type, request)
         const current = () => active.get(type) === request
         const result = { cacheVersion: CACHE_VERSION, dirTree: [], localFilesMetadata: [], count: 0 }
         try {
-            for (const root of roots) {
+            for (const [index, root] of roots.entries()) {
                 const scanned = await scan(root, count => {
                     if (current()) onProgress?.(result.count + count)
-                }, current)
+                }, current, cached?.localFilesMetadata[index])
                 if (!current()) return
                 result.dirTree.push(scanned.dirTree)
                 result.localFilesMetadata.push(scanned.metadata)
                 result.count += scanned.count
             }
-            cache.set(key, result)
+            // 扫描器只在整个目录树未变时返回原节点。
+            if (!cached || result.localFilesMetadata.some((folder, i) => folder !== cached.localFilesMetadata[i])) {
+                cache.set(key, result)
+            }
             return { ...result, type }
         } finally {
             if (current()) active.delete(type)
