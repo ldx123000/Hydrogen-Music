@@ -19,6 +19,11 @@ function windowMax() {
 function windowClose() {
     ipcRenderer.send('window-close')
 }
+function onWindowVisibilityChange(callback) {
+    const unsubscribe = subscribeChannel('window-visibility-changed', (_event, visible) => callback(visible))
+    ipcRenderer.send('request-window-visibility')
+    return unsubscribe
+}
 function getWindowMaximizedState() {
     return ipcRenderer.invoke('window-is-maximized')
 }
@@ -283,6 +288,7 @@ contextBridge.exposeInMainWorld('windowApi', {
     windowClose,
     getWindowMaximizedState,
     onWindowMaximizedChange,
+    onWindowVisibilityChange,
     toRegister,
     beforeQuit,
     exitApp,

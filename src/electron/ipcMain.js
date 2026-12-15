@@ -53,6 +53,13 @@ function sendWindowMaximizedState() {
     win.webContents.send('window-maximized-changed', win.isMaximized())
 }
 
+// 主窗口关闭了 backgroundThrottling，document.hidden 不能反映最小化和托盘隐藏。
+function sendWindowVisibility() {
+    const win = getActiveWindow()
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return
+    win.webContents.send('window-visibility-changed', win.isVisible() && !win.isMinimized())
+}
+
 function attachWindowStateListeners(win) {
     moduleState.removeWindowStateListeners?.()
 
@@ -61,18 +68,18 @@ function attachWindowStateListeners(win) {
         return
     }
 
-    const onWindowStateChange = () => {
-        sendWindowMaximizedState()
-    }
-
-    win.on('maximize', onWindowStateChange)
-    win.on('unmaximize', onWindowStateChange)
-    win.on('restore', onWindowStateChange)
-
+    const listeners = [
+        ['maximize', sendWindowMaximizedState],
+        ['unmaximize', sendWindowMaximizedState],
+        ['restore', sendWindowMaximizedState],
+        ['restore', sendWindowVisibility],
+        ['minimize', sendWindowVisibility],
+        ['show', sendWindowVisibility],
+        ['hide', sendWindowVisibility],
+    ]
+    for (const [event, listener] of listeners) win.on(event, listener)
     moduleState.removeWindowStateListeners = () => {
-        try { win.removeListener('maximize', onWindowStateChange) } catch (_) {}
-        try { win.removeListener('unmaximize', onWindowStateChange) } catch (_) {}
-        try { win.removeListener('restore', onWindowStateChange) } catch (_) {}
+        for (const [event, listener] of listeners) win.removeListener(event, listener)
     }
 }
 
@@ -113,6 +120,7 @@ module.exports = function registerMainIpc(win, app, lyricFunctions = {}) {
         win.minimize()
     })
 
+    ipcMain.on('request-window-visibility', sendWindowVisibility)
     ipcMain.removeHandler('window-is-maximized')
     ipcMain.handle('window-is-maximized', () => win?.isMaximized?.() || false)
 

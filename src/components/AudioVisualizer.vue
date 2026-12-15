@@ -27,11 +27,14 @@ const visible = computed(() => {
     return audioVisualizer.value && playerShow.value && !widgetState.value && !!currentMusic.value
 })
 
-function createFlatLevels() {
-    return Array.from({ length: BAR_COUNT }, () => FLAT_LEVEL)
-}
+const windowVisible = ref(false)
+let removeVisibilityListener
+const active = computed(() => visible.value && windowVisible.value)
 
-const levels = ref(createFlatLevels())
+// 柱子数量固定，只更新发生变化的高度，避免每一帧重新渲染 57 根柱子。
+const levels = new Float64Array(BAR_COUNT).fill(FLAT_LEVEL)
+const nextLevels = new Float64Array(BAR_COUNT)
+let bars = []
 const visualizerRef = ref(null)
 const barGap = ref(DEFAULT_BAR_GAP)
 
@@ -48,25 +51,33 @@ let resizeObserver = null
 let emptyAnalyserFrames = 0
 let lastAnalyserReattachAt = 0
 
+function applyLevels() {
+    for (let i = 0; i < BAR_COUNT; i++) {
+        if (levels[i] === nextLevels[i]) continue
+        levels[i] = nextLevels[i]
+        bars[i].style.transform = `scaleY(${levels[i]})`
+    }
+}
+
 function resetFlat() {
-    levels.value = createFlatLevels()
+    nextLevels.fill(FLAT_LEVEL)
+    applyLevels()
 }
 
 function settleFlat() {
     let changed = false
     let stillSettling = false
-
-    const nextLevels = levels.value.map(level => {
-        const delta = FLAT_LEVEL - level
-        if (Math.abs(delta) <= 0.001) return FLAT_LEVEL
-
+    for (let i = 0; i < BAR_COUNT; i++) {
+        const delta = FLAT_LEVEL - levels[i]
+        if (Math.abs(delta) <= 0.001) {
+            nextLevels[i] = FLAT_LEVEL
+            continue
+        }
         changed = true
-        const nextLevel = level + delta * 0.42
-        if (Math.abs(FLAT_LEVEL - nextLevel) > 0.001) stillSettling = true
-        return nextLevel
-    })
-
-    if (changed) levels.value = nextLevels
+        nextLevels[i] = levels[i] + delta * 0.42
+        if (Math.abs(FLAT_LEVEL - nextLevels[i]) > 0.001) stillSettling = true
+    }
+    if (changed) applyLevels()
     return stillSettling
 }
 
@@ -106,7 +117,7 @@ function resetAnalyser(options = {}) {
 }
 
 function refreshAnalyserForPlayback(playback) {
-    if (!visible.value || currentMusic.value !== playback) return
+    if (!active.value || currentMusic.value !== playback) return
 
     resetAnalyser({ keepPlayback: true })
     attachedPlayback = playback
@@ -231,7 +242,7 @@ function getHifiAnalyser(playback) {
     if (preparePromise && typeof preparePromise.then === 'function') {
         preparePromise
             .then(() => {
-                if (currentMusic.value === playback && visible.value) refreshAnalyserForPlayback(playback)
+                if (currentMusic.value === playback && active.value) refreshAnalyserForPlayback(playback)
             })
             .catch(() => {})
     }
@@ -241,7 +252,7 @@ function getHifiAnalyser(playback) {
 
 function tryAttachAnalyser(retryCount = 0) {
     clearAttachTimer()
-    if (!visible.value) return
+    if (!active.value) return
 
     const playback = currentMusic.value
     if (!playback) return
@@ -263,6 +274,7 @@ function tryAttachAnalyser(retryCount = 0) {
 
         if (analyser) {
             analyserData = new Uint8Array(analyser.frequencyBinCount)
+            if (playing.value && !animationFrame) animationFrame = window.requestAnimationFrame(drawFrame)
             return
         }
     } catch (_) {
@@ -270,58 +282,56 @@ function tryAttachAnalyser(retryCount = 0) {
         analyserData = null
     }
 
-    if (retryCount < RETRY_ATTACH_LIMIT) {
-        attachTimer = window.setTimeout(() => tryAttachAnalyser(retryCount + 1), 250)
+    if (playing.value) {
+        const delay = retryCount < RETRY_ATTACH_LIMIT ? 250 : ANALYSER_REATTACH_COOLDOWN_MS
+        attachTimer = window.setTimeout(() => tryAttachAnalyser(retryCount + 1), delay)
     }
 }
 
 function buildAnalyserLevels() {
-    if (!analyser || !analyserData || !playing.value) return null
+    if (!analyser || !analyserData || !playing.value) return false
 
     try {
         analyser.getByteFrequencyData(analyserData)
     } catch (_) {
         analyser = null
         analyserData = null
-        return null
+        return false
     }
 
-    const nextLevels = []
     let total = 0
 
     for (let i = 0; i < BAR_COUNT; i++) {
         const value = analyserData[i % analyserData.length] / FREQUENCY_VALUE_SCALE
         const level = Math.max(FLAT_LEVEL, value)
         total += level
-        nextLevels.push(level)
+        nextLevels[i] = level
     }
 
-    if (total / BAR_COUNT < FLAT_LEVEL + 0.015) return null
-    return nextLevels
+    return total / BAR_COUNT >= FLAT_LEVEL + 0.015
 }
 
 function reattachStaleAnalyser() {
-    if (!analyser || !playing.value || !visible.value) {
+    if (!analyser || !playing.value || !active.value) {
         emptyAnalyserFrames = 0
-        return false
+        return
     }
 
     emptyAnalyserFrames += 1
-    if (emptyAnalyserFrames < EMPTY_ANALYSER_FRAME_LIMIT) return false
+    if (emptyAnalyserFrames < EMPTY_ANALYSER_FRAME_LIMIT) return
 
     const now = Date.now()
-    if (now - lastAnalyserReattachAt < ANALYSER_REATTACH_COOLDOWN_MS) return false
+    if (now - lastAnalyserReattachAt < ANALYSER_REATTACH_COOLDOWN_MS) return
 
     lastAnalyserReattachAt = now
     const playback = currentMusic.value
     resetAnalyser({ keepPlayback: true })
     attachedPlayback = playback
     tryAttachAnalyser()
-    return true
 }
 
 function drawFrame() {
-    if (!visible.value) {
+    if (!active.value) {
         animationFrame = 0
         return
     }
@@ -333,15 +343,17 @@ function drawFrame() {
         return
     }
 
-    const analyserLevels = buildAnalyserLevels()
-
-    if (analyserLevels) {
+    if (buildAnalyserLevels()) {
         emptyAnalyserFrames = 0
-        levels.value = analyserLevels
+        applyLevels()
     } else {
-        const reattaching = reattachStaleAnalyser()
-        settleFlat()
-        if (!reattaching && !analyser && !attachTimer) tryAttachAnalyser()
+        reattachStaleAnalyser()
+        const settling = settleFlat()
+        if (!analyser && !attachTimer) tryAttachAnalyser()
+        if (!analyser && !settling) {
+            animationFrame = 0
+            return
+        }
     }
 
     animationFrame = window.requestAnimationFrame(drawFrame)
@@ -349,7 +361,7 @@ function drawFrame() {
 
 function start() {
     void nextTick(() => {
-        if (!visible.value) return
+        if (!active.value) return
         updateBarGap()
         if (!analyser && !attachTimer) tryAttachAnalyser()
         if (!animationFrame) animationFrame = window.requestAnimationFrame(drawFrame)
@@ -366,7 +378,7 @@ function stop() {
     resetFlat()
 }
 
-watch(visible, isVisible => {
+watch(active, isVisible => {
     if (isVisible) start()
     else stop()
 }, { immediate: true })
@@ -374,14 +386,16 @@ watch(visible, isVisible => {
 watch(currentMusic, () => {
     resetAnalyser()
     resetFlat()
-    if (visible.value) start()
+    if (active.value) start()
 })
 
 watch(playing, isPlaying => {
-    if (isPlaying && visible.value) start()
+    if (isPlaying && active.value) start()
 })
 
 onMounted(() => {
+    bars = Array.from(visualizerRef.value.children)
+    removeVisibilityListener = windowApi.onWindowVisibilityChange(value => { windowVisible.value = value })
     void nextTick(updateBarGap)
     if (typeof ResizeObserver !== 'undefined' && visualizerRef.value) {
         resizeObserver = new ResizeObserver(updateBarGap)
@@ -390,6 +404,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+    removeVisibilityListener()
+    windowVisible.value = false
     stop()
     resetAnalyser()
     if (resizeObserver) {
@@ -412,10 +428,11 @@ onBeforeUnmount(() => {
         aria-hidden="true"
     >
         <span
-            v-for="(level, index) in levels"
+            v-once
+            v-for="index in BAR_COUNT"
             :key="index"
             class="visualizer-bar"
-            :style="{ transform: `scaleY(${level})` }"
+            :style="{ transform: `scaleY(${FLAT_LEVEL})` }"
         ></span>
     </div>
 </template>
