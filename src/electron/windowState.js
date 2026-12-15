@@ -13,8 +13,10 @@ function restoreDimension(value, minimum, available) {
 function createMainWindowState(settingsStore, windowStateStore, workAreaSize) {
     const defaultRemember = getDefaultSettings().other.rememberWindowSize
     const isEnabled = () => settingsStore.get('settings.other.rememberWindowSize', defaultRemember) === true
-    const storedState = isEnabled() ? windowStateStore.store : {}
-    if (!isEnabled()) windowStateStore.clear()
+    const enabled = isEnabled()
+    const storedState = enabled ? windowStateStore.store : {}
+    let lastSaved = enabled ? storedState : null
+    if (!enabled && windowStateStore.size) windowStateStore.clear()
     const windowOptions = {
         width: restoreDimension(storedState.width, MIN_WIDTH, workAreaSize.width),
         height: restoreDimension(storedState.height, MIN_HEIGHT, workAreaSize.height),
@@ -44,15 +46,18 @@ function createMainWindowState(settingsStore, windowStateStore, workAreaSize) {
                 clearSaveTimer()
                 updateNormalSize()
                 if (!isEnabled()) {
-                    windowStateStore.clear()
+                    if (lastSaved) windowStateStore.clear()
+                    lastSaved = null
                     return
                 }
 
-                windowStateStore.store = { ...normalSize, isMaximized, isFullScreen }
+                if (lastSaved?.width === normalSize.width && lastSaved.height === normalSize.height &&
+                    lastSaved.isMaximized === isMaximized && lastSaved.isFullScreen === isFullScreen) return
+                lastSaved = { ...normalSize, isMaximized, isFullScreen }
+                windowStateStore.store = lastSaved
             }
             const scheduleSave = () => {
                 clearSaveTimer()
-                updateNormalSize()
                 saveTimer = setTimeout(save, SAVE_DELAY_MS)
             }
 

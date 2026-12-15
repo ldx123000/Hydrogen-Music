@@ -172,7 +172,7 @@ module.exports = function registerMainIpc(win, app, lyricFunctions = {}) {
     ipcMain.handle('dialog:openDirectory', handleOpenDirectoryDialog)
     ipcMain.handle('dialog:openFile', handleOpenDirectoryDialog)
     ipcMain.on('register-shortcuts', () => {
-        registerShortcuts(win, app)
+        registerShortcuts(win, settingsStore)
     })
     ipcMain.on('unregister-shortcuts', () => {
         Menu.setApplicationMenu(null)

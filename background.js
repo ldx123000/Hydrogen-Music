@@ -273,7 +273,7 @@ const createWindow = () => {
     // 监听来自 ipcMain 的菜单更新事件（仅 macOS 生效，并加强负载校验）
     const registerShortcuts = require('./src/electron/shortcuts')
     const { updateApplicationMenu } = registerShortcuts
-    win.on('update-dock-menu', async (songInfo) => {
+    win.on('update-dock-menu', songInfo => {
         if (process.platform !== 'darwin') return;
 
         // 更新 Dock 菜单（仅在 macOS 上）
@@ -281,7 +281,7 @@ const createWindow = () => {
 
         // 更新应用菜单（macOS上仍然显示歌曲信息；songInfo 可为空）
         try {
-            await updateApplicationMenu(win, app, songInfo);
+            updateApplicationMenu(win, app, songInfo);
         } catch (error) {
             console.error('更新应用菜单失败:', error);
         }
@@ -461,7 +461,7 @@ const createWindow = () => {
     MusicDownload(win)
     LocalFiles(win, app)
     InitTray(win, app, path.resolve(__dirname, './src/assets/icon/' + (process.platform === 'win32' ? 'icon.ico' : 'icon.png')))
-    registerShortcuts(win, app)
+    registerShortcuts(win, settingsStore)
 
   // create mpris
   if (isCreateMpris && typeof createMpris === 'function') {
@@ -559,7 +559,7 @@ const createLyricWindow = () => {
     })
 
     // 添加备用显示逻辑，防止ready-to-show事件不触发
-    setTimeout(() => {
+    const showTimer = setTimeout(() => {
         if (lyricWin && !lyricWin.isDestroyed() && !lyricWin.isVisible()) {
             lyricWin.show()
         }
@@ -567,9 +567,14 @@ const createLyricWindow = () => {
         bumpTopMost()
     }, 2000)
 
-    lyricWin.on('closed', () => {
+    const owner = myWindow
+    const onOwnerFocusChange = () => scheduleBumpTopMost(40)
+    lyricWin.once('closed', () => {
+        clearTimeout(showTimer)
         clearBumpTopMostTimer()
-        lyricWindow = null
+        owner?.off('focus', onOwnerFocusChange)
+        owner?.off('blur', onOwnerFocusChange)
+        if (lyricWindow === lyricWin) lyricWindow = null
     })
 
     lyricWin.setMenu(null)
@@ -586,10 +591,8 @@ const createLyricWindow = () => {
             lyricWin.on(evt, () => scheduleBumpTopMost(80))
         })
         // 当主窗口获得/失去焦点时也尝试顶置一次（减少被 UWP 挤压的概率）
-        if (myWindow) {
-            myWindow.on('focus', () => scheduleBumpTopMost(40))
-            myWindow.on('blur', () => scheduleBumpTopMost(40))
-        }
+        owner?.on('focus', onOwnerFocusChange)
+        owner?.on('blur', onOwnerFocusChange)
     }
 
     return lyricWin

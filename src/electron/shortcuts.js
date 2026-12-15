@@ -1,110 +1,36 @@
-const { Menu, globalShortcut } = require('electron')
-const Store = require('electron-store').default;
+const { Menu, globalShortcut, app } = require('electron')
+const { getDefaultSettings } = require('../shared/settingsSchema.mjs')
 
-// 存储当前应用菜单的引用
-let currentApplicationMenu = null;
+const controls = [
+    ['play', '播放/暂停', 'music-playing-control'],
+    ['last', '上一首', 'music-song-control', 'last'],
+    ['next', '下一首', 'music-song-control', 'next'],
+    ['volumeUp', '音量加', 'music-volume-up', 'volumeUp'],
+    ['volumeDown', '音量减', 'music-volume-down', 'volumeDown'],
+    ['processForward', '快进 (3s)', 'music-process-control', 'forward'],
+    ['processBack', '后退 (3s)', 'music-process-control', 'back'],
+]
 
-// 创建应用菜单的函数
-async function createApplicationMenu(win, app, songInfo) {
-    try {
-        const settingsStore = new Store({name: 'settings'});
-        const shortcuts = await settingsStore.get('settings.shortcuts');
-        if(!shortcuts) return
-        else if(!(shortcuts.find(shortcut => shortcut.id == 'processForward') || shortcuts.find(shortcut => shortcut.id == 'processBack'))){
-            shortcuts.push({
-                id: 'processForward',
-                name: '快进(3s)',
-            shortcut: 'CommandOrControl+]',
-            globalShortcut: 'CommandOrControl+Alt+]',
-        },
-        {
-            id: 'processBack',
-            name: '后退(3s)',
-            shortcut: 'CommandOrControl+[',
-            globalShortcut: 'CommandOrControl+Alt+[',
-        })
-        settingsStore.set('settings.shortcuts', shortcuts);
+let menuControls = []
+
+function updateApplicationMenu(win, app, songInfo) {
+    const play = () => win.webContents.send('music-playing-control')
+    const musicSubmenu = []
+    if (songInfo?.name && songInfo.artist) {
+        musicSubmenu.push({ label: '♪ ' + songInfo.name + ' - ' + songInfo.artist, enabled: false }, { type: 'separator' })
     }
-    
-    const musicSubmenu = [];
-    
-    // 如果有歌曲信息，添加到音乐菜单顶部
-    if (songInfo && songInfo.name && songInfo.artist) {
-        musicSubmenu.push({
-            label: `♪ ${songInfo.name} - ${songInfo.artist}`,
-            enabled: false // 仅显示信息，不可点击
-        });
-        musicSubmenu.push({ type: 'separator' });
-    }
-    
-    // 添加音乐控制项
     musicSubmenu.push(
-        {
-            label: '播放/暂停',
-            accelerator: 'Space',
-            click: () => { win.webContents.send('music-playing-control') }
-        },
-        {
-            label: '播放/暂停',
-            accelerator: 'F5',
-            click: () => { win.webContents.send('music-playing-control') }
-        },
-        {
-            label: '播放/暂停',
-            accelerator: shortcuts.find(shortcut => shortcut.id == 'play').shortcut,
-            click: () => { win.webContents.send('music-playing-control') }
-        },
-        {
-            label: '上一首',
-            accelerator: shortcuts.find(shortcut => shortcut.id == 'last').shortcut,
-            click: () => { win.webContents.send('music-song-control', 'last') }
-        },
-        {
-            label: '下一首',
-            accelerator: shortcuts.find(shortcut => shortcut.id == 'next').shortcut,
-            click: () => { win.webContents.send('music-song-control', 'next') }
-        },
-        {
-            label: '音量加',
-            accelerator: shortcuts.find(shortcut => shortcut.id == 'volumeUp').shortcut,
-            click: () => { win.webContents.send('music-volume-up', 'volumeUp') }
-        },
-        {
-            label: '音量减',
-            accelerator: shortcuts.find(shortcut => shortcut.id == 'volumeDown').shortcut,
-            click: () => { win.webContents.send('music-volume-down', 'volumeDown') }
-        },
-        {
-            label: '快进 (3s)',
-            accelerator: shortcuts.find(shortcut => shortcut.id == 'processForward').shortcut,
-            click: () => { win.webContents.send('music-process-control', 'forward') }
-        },
-        {
-            label: '后退 (3s)',
-            accelerator: shortcuts.find(shortcut => shortcut.id == 'processBack').shortcut,
-            click: () => { win.webContents.send('music-process-control', 'back') }
-        },
-        {
-            label: '隐藏播放器',
-            accelerator: 'Escape',
-            click: () => { win.webContents.send('hide-player') }
-        }
-    );
+        { label: '播放/暂停', accelerator: 'Space', click: play },
+        { label: '播放/暂停', accelerator: 'F5', click: play },
+        ...menuControls.map(({ label, accelerator, click }) => ({ label, accelerator, click })),
+        { label: '隐藏播放器', accelerator: 'Escape', click: () => win.webContents.send('hide-player') }
+    )
 
     const menuTemplate = [
-        // 在macOS上，第一个菜单项应该是应用名
         ...(process.platform === 'darwin' && app ? [{
             label: app.getName ? app.getName() : 'Hydrogen Music',
             submenu: [
                 { role: 'about' },
-                // { type: 'separator' },
-                // 移除 services 菜单，因为它会添加"语音"等不需要的选项
-                // { role: 'services' },
-                // { type: 'separator' },
-                // { role: 'hide' },
-                // { role: 'hideothers' },
-                // { role: 'unhide' },
-                // { type: 'separator' },
                 { role: 'quit' }
             ]
         }] : []),
@@ -139,8 +65,6 @@ async function createApplicationMenu(win, app, songInfo) {
                 { role: 'zoom', label: '缩放' },
                 { type: 'separator' },
                 { role: 'reload', label: '重新加载' },
-                // { role: 'forceReload', label: '强制重新加载' },
-                // { role: 'toggleDevTools', label: '切换开发者工具' },
                 { type: 'separator' },
                 { role: 'togglefullscreen', label: '切换全屏' },
                 { type: 'separator' },
@@ -148,71 +72,41 @@ async function createApplicationMenu(win, app, songInfo) {
             ]
         }
     ];
-        
-    currentApplicationMenu = Menu.buildFromTemplate(menuTemplate);
-    Menu.setApplicationMenu(currentApplicationMenu);
-    } catch (error) {
-        console.error('创建应用菜单时出错:', error);
-        // 创建一个简单的备用菜单
-        const fallbackTemplate = [
-            {
-                label: '音乐',
-                submenu: [
-                    {
-                        label: '播放/暂停',
-                        accelerator: 'Space',
-                        click: () => { if (win) win.webContents.send('music-playing-control') }
-                    }
-                ]
-            }
-        ];
-        currentApplicationMenu = Menu.buildFromTemplate(fallbackTemplate);
-        Menu.setApplicationMenu(currentApplicationMenu);
-    }
+    Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate))
 }
 
-module.exports = async function registerShortcuts(win, app) {
+// 切歌只更新菜单文字。快捷键仅在启动或变更设置时读取，菜单与全局快捷键共用命令。
+module.exports = function registerShortcuts(win, store, settings = store.get('settings')) {
+    if (!settings?.shortcuts) return
+
+    const keys = new Map(settings.shortcuts.map(item => [item.id, item]))
+    const missing = getDefaultSettings().shortcuts.filter(item => !keys.has(item.id))
+    if (missing.length) {
+        for (const item of missing) keys.set(item.id, item)
+        store.set('settings.shortcuts', [...settings.shortcuts, ...missing])
+    }
+    menuControls = controls.map(([id, label, ...command]) => ({
+        label,
+        accelerator: keys.get(id).shortcut,
+        global: keys.get(id).globalShortcut,
+        click: () => win.webContents.send(...command),
+    }))
     try {
-        // 初始创建应用菜单（不显示歌曲信息）
-        await createApplicationMenu(win, app);
-        
-        const settingsStore = new Store({name: 'settings'});
-        const shortcuts = await settingsStore.get('settings.shortcuts');
-        if(!shortcuts) return;
-
-    globalShortcut.unregisterAll();
-    
-    globalShortcut.register('CommandOrControl+Shift+F12', () => {
-        // 获取当前窗口并打开控制台
-        win.webContents.openDevTools({mode: 'detach'});
-    });
-    
-    if(!settingsStore.get('settings.other.globalShortcuts')) return
-    globalShortcut.register(shortcuts.find(shortcut => shortcut.id == 'play').globalShortcut, () => {
-        win.webContents.send('music-playing-control')
-    })
-    globalShortcut.register(shortcuts.find(shortcut => shortcut.id == 'last').globalShortcut, () => {
-        win.webContents.send('music-song-control', 'last')
-    })
-    globalShortcut.register(shortcuts.find(shortcut => shortcut.id == 'next').globalShortcut, () => {
-        win.webContents.send('music-song-control', 'next')
-    })
-    globalShortcut.register(shortcuts.find(shortcut => shortcut.id == 'volumeUp').globalShortcut, () => {
-        win.webContents.send('music-volume-up', 'volumeUp')
-    })
-    globalShortcut.register(shortcuts.find(shortcut => shortcut.id == 'volumeDown').globalShortcut, () => {
-        win.webContents.send('music-volume-down', 'volumeDown')
-    })
-    globalShortcut.register(shortcuts.find(shortcut => shortcut.id == 'processForward').globalShortcut, () => {
-        win.webContents.send('music-process-control', 'forward')
-    })
-    globalShortcut.register(shortcuts.find(shortcut => shortcut.id == 'processBack').globalShortcut, () => {
-        win.webContents.send('music-process-control', 'back')
-    })
+        updateApplicationMenu(win, app)
     } catch (error) {
-        console.error('注册快捷键时出错:', error);
+        console.error('创建应用菜单失败:', error)
+    }
+    globalShortcut.unregisterAll()
+    globalShortcut.register('CommandOrControl+Shift+F12', () => win.webContents.openDevTools({ mode: 'detach' }))
+    if (!settings.other?.globalShortcuts) return
+    for (const item of menuControls) {
+        if (!item.global) continue
+        try {
+            if (!globalShortcut.register(item.global, item.click)) console.warn('全局快捷键已被占用:', item.global)
+        } catch (error) {
+            console.error('注册全局快捷键失败:', item.global, error)
+        }
     }
 }
 
-// 导出更新应用菜单的函数
-module.exports.updateApplicationMenu = createApplicationMenu;
+module.exports.updateApplicationMenu = updateApplicationMenu

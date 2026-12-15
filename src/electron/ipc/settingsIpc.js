@@ -38,7 +38,7 @@ function registerSettingsIpc({ ipcMain, settingsStore, win, registerShortcuts })
         const normalizedSettings = normalizeDirectorySettings(parsedSettings)
         settingsStore.set('settings', normalizedSettings)
         win.emit('save-window-state')
-        registerShortcuts(win)
+        registerShortcuts(win, settingsStore, normalizedSettings)
     })
 
     ipcMain.handle('set-remember-window-size', (_event, enabled) => {
@@ -60,7 +60,7 @@ function registerSettingsIpc({ ipcMain, settingsStore, win, registerShortcuts })
 
         const initSettings = getDefaultSettings()
         settingsStore.set('settings', initSettings)
-        registerShortcuts(win)
+        registerShortcuts(win, settingsStore, initSettings)
         return initSettings
     })
 }
