@@ -229,10 +229,7 @@ watch(
 )
 watch(
     () => [userStore.homePage, userStore.cloudDiskPage, userStore.personalFMPage, userStore.sirenPage, userStore.localOnlyMode],
-    () => {
-        observeHeaderLayout()
-    },
-    { deep: true }
+    () => observeHeaderLayout()
 )
 watch(
     () => playerStore.widgetState,

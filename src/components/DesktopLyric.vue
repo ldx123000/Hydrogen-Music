@@ -317,6 +317,7 @@ let lastSeekSerial = 0;
 let activeSongSerial = null;
 let activeSongId = '';
 let lastLyricSyncSequence = 0;
+let lineScanTimingCache = null;
 let baselineWindowWidth = 0;
 let baselineWindowHeightOneLine = 0; // 以“单行歌词高度”为基准的窗口外部高度
 let lastAppliedHeight = 0;
@@ -707,6 +708,7 @@ const advanceLyricIndexForVisualProgress = visualProgress => {
     if (visualIndex <= currentLyricIndex.value) return false;
 
     currentLyricIndex.value = visualIndex;
+    lineScanTimingCache = null;
     return true;
 };
 
@@ -733,13 +735,26 @@ const estimateLyricVocalDurationSec = text => {
 
 const getLineScanTiming = () => {
     const index = currentLyricIndex.value;
-    if (!Array.isArray(lyricsArray.value) || index < 0 || index >= lyricsArray.value.length) return null;
+    const lyrics = lyricsArray.value;
+    if (!Array.isArray(lyrics) || index < 0 || index >= lyrics.length) return null;
 
     const currentText = String(currentLyricText.value || '').trim();
     if (!currentText || currentText === '♪') return null;
 
     const startTime = getLyricLineTime(index);
     if (startTime === null) return null;
+
+    const duration = Number(songDuration.value) || 0;
+    if (
+        lineScanTimingCache
+        && lineScanTimingCache.lyrics === lyrics
+        && lineScanTimingCache.index === index
+        && lineScanTimingCache.text === currentText
+        && lineScanTimingCache.startTime === startTime
+        && lineScanTimingCache.duration === duration
+    ) {
+        return lineScanTimingCache.timing;
+    }
 
     const estimatedDuration = estimateLyricVocalDurationSec(currentText);
     const nextTimedLineTime = findNextTimedLineTime(index);
@@ -748,7 +763,17 @@ const getLineScanTiming = () => {
         : nextTimedLineTime;
 
     const rawDuration = endTime - startTime;
-    if (!Number.isFinite(rawDuration) || rawDuration < MIN_LINE_SCAN_DURATION_SEC) return null;
+    if (!Number.isFinite(rawDuration) || rawDuration < MIN_LINE_SCAN_DURATION_SEC) {
+        lineScanTimingCache = {
+            lyrics,
+            index,
+            text: currentText,
+            startTime,
+            duration,
+            timing: null,
+        };
+        return null;
+    }
 
     const maxDuration = Math.max(MIN_LINE_SCAN_DURATION_SEC, Math.min(rawDuration * 0.92, MAX_LINE_SCAN_DURATION_SEC));
     const scanDuration = clamp(
@@ -757,11 +782,20 @@ const getLineScanTiming = () => {
         maxDuration
     );
 
-    return {
+    const timing = {
         startTime,
         endTime,
         scanDuration,
     };
+    lineScanTimingCache = {
+        lyrics,
+        index,
+        text: currentText,
+        startTime,
+        duration,
+        timing,
+    };
+    return timing;
 };
 
 const getVisualPlaybackProgress = (now = performance.now()) => {
@@ -957,6 +991,7 @@ const handleLyricUpdate = (event, data) => {
             }
             currentSong.value = data.song;
             lyricsArray.value = data.lyrics || [];
+            lineScanTimingCache = null;
             currentLyricIndex.value = nextSyncState.currentLyricIndex;
             progress.value = nextSyncState.progress;
             if (typeof data.playing === 'boolean') {
@@ -983,6 +1018,7 @@ const handleLyricUpdate = (event, data) => {
                 lastLyricSyncSequence = incomingSyncSequence;
             }
             currentLyricIndex.value = data.currentIndex;
+            lineScanTimingCache = null;
             progress.value = data.progress;
             songDuration.value = normalizePlaybackDuration(data.duration || songDuration.value);
             syncPlaybackClock(data.progress, { snap: isSeekSync || previousLyricIndex !== data.currentIndex });
@@ -1112,6 +1148,7 @@ const closeLyric = () => {
 // 歌词显示模式切换
 const selectLyricType = (type) => {
     selectedLyricType.value = type;
+    lineScanTimingCache = null;
     hideContextMenu();
 };
 

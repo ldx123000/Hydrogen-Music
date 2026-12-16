@@ -14,7 +14,8 @@ const offset = ref(0)
 const inviting = ref('')
 const sent = ref(new Set())
 let generation = 0
-const visibleFriends = computed(() => friends.value.filter(friend => friend.nickname?.toLowerCase().includes(filter.value.trim().toLowerCase())))
+const normalizedFilter = computed(() => filter.value.trim().toLowerCase())
+const visibleFriends = computed(() => friends.value.filter(friend => friend.nickname?.toLowerCase().includes(normalizedFilter.value)))
 async function load() {
     if (loading.value || !more.value || !user.user?.userId) return
     const token = generation

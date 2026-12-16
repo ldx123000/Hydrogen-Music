@@ -16,7 +16,7 @@ export const useListenTogetherStore = defineStore('listenTogether', () => {
     const songCache = new Map()
     async function details(ids, active) {
         for (const song of player.songList || []) if (isTogetherSong(song)) songCache.set(String(song.id), song)
-        const missing = ids.filter(id => !songCache.has(String(id)))
+        const missing = [...new Set(ids.map(id => String(id)))].filter(id => !songCache.has(id))
         for (let offset = 0; offset < missing.length; offset += 200) {
             const result = await getSongDetail(missing.slice(offset, offset + 200))
             if (!active()) return []

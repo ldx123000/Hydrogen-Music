@@ -172,10 +172,10 @@ export const useOtherStore = defineStore('otherStore', {
                     return false;
                 }
 
-                const sortedBrs = brs
+                const sortedBrs = [...new Set(brs
                     .map(item => Number(item?.br))
                     .filter(br => Number.isFinite(br) && br > 0)
-                    .sort((a, b) => b - a);
+                )].sort((a, b) => b - a);
 
                 if (sortedBrs.length === 0) {
                     noticeOpen('MV 资源不可用', 2);

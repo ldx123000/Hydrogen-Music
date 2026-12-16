@@ -84,6 +84,33 @@ test('主进程网易云请求保留会话覆盖顺序和登录回写，提交�
   assert.equal(calls.length, 2)
 })
 
+test('主进程并发网易云请求共享一次会话 Cookie 读取', async t => {
+  const { registerNcmIpc } = require('../src/electron/ipc/ncmIpc')
+  const handlers = new Map()
+  let cookieReads = 0
+  const cookies = {
+    get: async () => {
+      cookieReads++
+      await new Promise(resolve => setImmediate(resolve))
+      return [{ name: 'MUSIC_U', value: 'session' }]
+    },
+  }
+  const ipcMain = { removeHandler: name => handlers.delete(name), handle: (name, fn) => handlers.set(name, fn) }
+  registerNcmIpc({ ipcMain, win: { webContents: { session: { cookies } } } })
+  const previous = axios.defaults.adapter
+  t.after(() => { axios.defaults.adapter = previous })
+  axios.defaults.adapter = async config => ({
+    status: 200,
+    data: { ok: true, cookie: config.params.cookie },
+    headers: {},
+  })
+  const invoke = request => handlers.get('ncm-api-request')({}, request)
+  const url = 'http://localhost:36530/song'
+  const results = await Promise.all([invoke({ url }), invoke({ url }), invoke({ url })])
+  assert.deepEqual(results.map(result => result.data.cookie), Array(3).fill('MUSIC_U=session'))
+  assert.equal(cookieReads, 2)
+})
+
 test('远程媒体保留域名和请求头限制，超时重试后返回音频数据', async t => {
   const { registerRemoteMediaIpc } = require('../src/electron/ipc/remoteMediaIpc')
   const handlers = new Map()

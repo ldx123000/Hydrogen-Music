@@ -187,7 +187,7 @@ export function createTogetherSession({ state, api, playback, userId, applyRemot
         const ids = togetherIds(playlist.displayList?.result)
         const randomIds = togetherIds(playlist.randomList?.result || ids)
         const mode = playlist.playMode || state.mode
-        const nextKey = JSON.stringify([ids, randomIds, mode])
+        const nextKey = `${mode}|${ids.join(',')}|${randomIds.join(',')}`
         const queueChanged = Array.isArray(playlist.displayList?.result) && nextKey !== queueKey
         const identity = hasCommand ? commandIdentity(command) : ''
         const commandChanged = hasCommand && (force || identity !== seenCommand)
@@ -243,7 +243,7 @@ export function createTogetherSession({ state, api, playback, userId, applyRemot
         if (!ids.includes(String(p.song.id))) ids.push(String(p.song.id))
         const mode = togetherPlayMode(p.playMode)
         const randomIds = mode === 'RANDOM' ? togetherIds((p.shuffledSongs || p.songs || []).filter(isTogetherSong)) : ids
-        const key = JSON.stringify([ids, randomIds, mode])
+        const key = `${mode}|${ids.join(',')}|${randomIds.join(',')}`
         if (key !== queueKey) {
             const version = versions.filter(v => String(v.userId) !== String(userId()))
             const own = versions.find(v => String(v.userId) === String(userId()))

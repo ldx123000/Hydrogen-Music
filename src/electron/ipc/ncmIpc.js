@@ -150,7 +150,8 @@ const parseSetCookieHeader = rawCookie => {
 }
 
 function registerNcmIpc({ ipcMain, win }) {
-    async function getNcmApiSessionCookieString() {
+    let sessionCookieRead = null
+    async function readNcmApiSessionCookieString() {
         const cookies = win.webContents.session.cookies
         const sources = await Promise.all(ncmApiCookieUrls.map(async url => {
             try {
@@ -167,6 +168,15 @@ function registerNcmIpc({ ipcMain, win }) {
             }
         }
         return Array.from(values, ([name, value]) => `${name}=${value}`).join('; ')
+    }
+
+    // 并发请求共享同一次 Cookie 读取，不保留结果，登录和切换账号仍会立即生效。
+    async function getNcmApiSessionCookieString() {
+        if (sessionCookieRead) return sessionCookieRead
+        sessionCookieRead = readNcmApiSessionCookieString().finally(() => {
+            sessionCookieRead = null
+        })
+        return sessionCookieRead
     }
 
     const syncNcmApiResponseCookies = async (urlObj, headers = {}) => {
