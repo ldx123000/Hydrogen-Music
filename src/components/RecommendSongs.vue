@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { getHistoryRecommendSongDates } from '../api/playlist';
 import { useLibraryStore } from '../store/libraryStore';
@@ -21,9 +21,11 @@ const dateDropdownOpen = ref(false);
 const dropdownRef = ref(null);
 const dateOptionRefs = ref([]);
 const activeOptionIndex = ref(-1);
+const clockNow = ref(Date.now());
+let loadSongsToken = 0;
 
 const todayDate = computed(() => {
-    const now = new Date();
+    const now = new Date(clockNow.value);
     const year = now.getFullYear();
     const month = `${now.getMonth() + 1}`.padStart(2, '0');
     const day = `${now.getDate()}`.padStart(2, '0');
@@ -31,7 +33,7 @@ const todayDate = computed(() => {
 });
 
 const reachedDailyUpdateTime = computed(() => {
-    const now = new Date();
+    const now = new Date(clockNow.value);
     return now.getHours() >= 6;
 });
 
@@ -176,15 +178,18 @@ const normalizeDateList = result => {
 };
 
 const syncRouteDateQuery = async date => {
+    if (route.name !== 'rec') return;
     const query = { ...route.query };
     if (!date) delete query.date;
     else query.date = date;
-    await router.replace({ path: route.path, query });
+    await router.replace({ path: route.path, query }).catch(() => {});
 };
 
 const loadRecommendSongs = async date => {
+    const token = ++loadSongsToken;
     if (!date) {
-        libraryStore.librarySongs = [];
+        libraryStore.recommendSongs = [];
+        loadingSongs.value = false;
         return;
     }
 
@@ -194,9 +199,9 @@ const loadRecommendSongs = async date => {
     try {
         await libraryStore.updateRecommendSongs(shouldUseTodayRecommend ? '' : date);
     } catch (e) {
-        noticeOpen('获取推荐歌曲失败', 2);
+        if (token === loadSongsToken) noticeOpen('获取推荐歌曲失败', 2);
     } finally {
-        loadingSongs.value = false;
+        if (token === loadSongsToken) loadingSongs.value = false;
     }
 };
 
@@ -237,7 +242,7 @@ watch(selectedDate, async (date, oldDate) => {
 watch(
     () => route.query.date,
     async () => {
-        if (!initialized.value) return;
+        if (!initialized.value || route.name !== 'rec') return;
         const queryDate = typeof route.query.date == 'string' ? route.query.date : '';
         const targetDate = queryDate && hasDateOption(queryDate) ? queryDate : dateOptions.value[0] || '';
         if (targetDate == selectedDate.value) return;
@@ -283,7 +288,12 @@ onMounted(async () => {
     initialized.value = true;
 });
 
+onActivated(() => {
+    clockNow.value = Date.now();
+});
+
 onUnmounted(() => {
+    loadSongsToken += 1;
     window.removeEventListener('click', handleClickOutside);
 });
 
@@ -333,12 +343,12 @@ onDeactivated(() => {
                 </div>
             </div>
             <div class="rec-option rec-option-action">
-                <button class="play-all" @click="playAll('rec', libraryStore.librarySongs)">播放全部</button>
+                <button class="play-all" @click="playAll('rec', libraryStore.recommendSongs)">播放全部</button>
             </div>
             <span class="rec-status" v-if="loadingSongs">正在加载推荐歌曲...</span>
             <span class="rec-status" v-else-if="!dateOptions.length">暂无可用日推日期</span>
         </div>
-        <LibrarySongList :songlist="libraryStore.librarySongs"></LibrarySongList>
+        <LibrarySongList :songlist="libraryStore.recommendSongs"></LibrarySongList>
     </div>
 </template>
 

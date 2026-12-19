@@ -12,8 +12,6 @@ export function getBanner(id) {
         params: {
             type: id
         }
-    }).then(data => {
-        return data
     })
 }
 

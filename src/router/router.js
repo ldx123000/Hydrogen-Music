@@ -212,7 +212,8 @@ const routes = [
         name: 'search',
         component: SearchResult,
         beforeEnter: (to, from, next) => {
-            otherStore.getSearchInfo(to.query.keywords)
+            // 返回相同搜索时仅重试失败的分类，保留现有列表和滚动位置。
+            void otherStore.getSearchInfo(to.query.keywords, true)
             next()
         }
     },

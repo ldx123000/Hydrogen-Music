@@ -137,8 +137,10 @@ async function listFontConfigFonts() {
 }
 
 async function listMacFonts() {
-    const fontConfigFonts = await listFontConfigFonts()
-    const output = await execFirstFileText(MAC_SYSTEM_PROFILER_COMMANDS, ['SPFontsDataType', '-json'])
+    const [fontConfigFonts, output] = await Promise.all([
+        listFontConfigFonts(),
+        execFirstFileText(MAC_SYSTEM_PROFILER_COMMANDS, ['SPFontsDataType', '-json']),
+    ])
     if (!output) return fontConfigFonts
 
     try {
@@ -167,6 +169,7 @@ async function listMacFonts() {
 
 async function listWindowsFonts() {
     const command = [
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
         "$paths = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts','HKCU:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts';",
         '$paths | ForEach-Object {',
         '  if (Test-Path $_) {',
@@ -181,7 +184,10 @@ async function listWindowsFonts() {
     return uniqueFontOptions(output.split(/\r?\n/).map(name => ({ label: name, value: name })))
 }
 
-async function listSystemFonts() {
+let cachedFonts = null
+let pendingFontsPromise = null
+
+async function loadSystemFontsUncached() {
     try {
         if (process.platform === 'darwin') return await listMacFonts()
         if (process.platform === 'win32') return await listWindowsFonts()
@@ -193,6 +199,35 @@ async function listSystemFonts() {
     return []
 }
 
+async function listSystemFonts({ force = false, loader = loadSystemFontsUncached } = {}) {
+    if (!force && Array.isArray(cachedFonts) && cachedFonts.length > 0) {
+        return cachedFonts
+    }
+    if (!force && pendingFontsPromise) {
+        return pendingFontsPromise
+    }
+
+    const request = Promise.resolve()
+        .then(() => loader())
+        .then(fonts => {
+            const normalized = Array.isArray(fonts) ? fonts : []
+            if (normalized.length > 0) cachedFonts = normalized
+            return normalized
+        })
+        .finally(() => {
+            if (pendingFontsPromise === request) pendingFontsPromise = null
+        })
+
+    pendingFontsPromise = request
+    return request
+}
+
+function clearSystemFontsCache() {
+    cachedFonts = null
+    pendingFontsPromise = null
+}
+
 module.exports = {
+    clearSystemFontsCache,
     listSystemFonts,
 }

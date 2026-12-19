@@ -1,6 +1,7 @@
 <script setup>
   import { markRaw, onMounted, onBeforeUnmount, watch } from 'vue'
   import Plyr from 'plyr'
+  import blankVideo from '../assets/blank.webm'
   import '../assets/css/plyr.css'
   import { musicVideoCheck } from '../utils/player/lazy';
   import { getPlaybackSnapshot } from '../utils/player/playbackTicker';
@@ -61,6 +62,12 @@
   
   onMounted(() => {
     const config = {
+      // 背景视频跟随歌曲时间轴，不能读写独立 MV 的倍速和音量。
+      storage: { enabled: false },
+      muted: true,
+      volume: 0,
+      loadSprite: false,
+      blankVideo,
       autoplay: false,
       controls: []
     };

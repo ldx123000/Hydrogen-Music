@@ -1,31 +1,29 @@
 const http = require('http')
 const path = require('path')
-
-// 启动内置的增强版网易云 API 服务。
-let enhancedApi = null;
-let generateNcmApiConfig = null;
-try {
-    process.env.DOTENV_CONFIG_QUIET = process.env.DOTENV_CONFIG_QUIET || 'true'
-    enhancedApi = require('@neteasecloudmusicapienhanced/api');
-} catch (error) {
-    console.log('增强版API加载失败:', error.message);
-}
-
-if (enhancedApi) {
-    try {
-        generateNcmApiConfig = require('@neteasecloudmusicapienhanced/api/generateConfig');
-    } catch (error) {
-        console.log('API配置初始化模块加载失败:', error.message);
-    }
-}
+const { setTimeout: delay } = require('node:timers/promises')
 
 const API_PORT = 36530
 const API_READY_TIMEOUT_MS = 12000
 const API_READY_POLL_INTERVAL_MS = 150
-const API_READY_SETTLE_DELAY_MS = 250
 
-function delay(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms))
+function loadEnhancedApi() {
+    let enhancedApi = null
+    let generateNcmApiConfig = null
+    try {
+        process.env.DOTENV_CONFIG_QUIET = process.env.DOTENV_CONFIG_QUIET || 'true'
+        enhancedApi = require('@neteasecloudmusicapienhanced/api')
+    } catch (error) {
+        console.log('增强版API加载失败:', error.message)
+    }
+
+    if (enhancedApi) {
+        try {
+            generateNcmApiConfig = require('@neteasecloudmusicapienhanced/api/generateConfig')
+        } catch (error) {
+            console.log('API配置初始化模块加载失败:', error.message)
+        }
+    }
+    return { enhancedApi, generateNcmApiConfig }
 }
 
 function waitForServerListening(server, timeoutMs = 4000) {
@@ -90,7 +88,7 @@ async function waitForApiReachable(url, timeoutMs = API_READY_TIMEOUT_MS, interv
     throw lastError || new Error('ncm-api-unreachable')
 }
 
-async function getNcmApiModuleDefs() {
+async function getNcmApiModuleDefs(enhancedApi) {
     if (!enhancedApi || typeof enhancedApi.getModulesDefinitions !== 'function') return undefined
 
     const moduleRoot = path.join(path.dirname(require.resolve('@neteasecloudmusicapienhanced/api')), 'module')
@@ -114,28 +112,28 @@ async function getNcmApiModuleDefs() {
 }
 
 module.exports = async function startNeteaseMusicApi() {
+    const { enhancedApi, generateNcmApiConfig } = loadEnhancedApi()
     if (enhancedApi && enhancedApi.serveNcmApi) {
         try {
             if (typeof generateNcmApiConfig === 'function') {
                 await generateNcmApiConfig()
             }
-            const moduleDefs = await getNcmApiModuleDefs()
+            const moduleDefs = await getNcmApiModuleDefs(enhancedApi)
             const appExt = await enhancedApi.serveNcmApi({
                 checkVersion: false,
                 port: API_PORT,
                 moduleDefs,
-            });
+            })
             await waitForServerListening(appExt && appExt.server)
             await waitForApiReachable(`http://127.0.0.1:${API_PORT}/`)
-            await delay(API_READY_SETTLE_DELAY_MS)
-            return { ready: true };
+            return { ready: true }
         } catch (error) {
-            const errorMessage = error && error.message ? error.message : 'unknown error';
-            console.log('API服务器启动失败:', errorMessage);
-            return { ready: false, error: errorMessage };
+            const errorMessage = error && error.message ? error.message : 'unknown error'
+            console.log('API服务器启动失败:', errorMessage)
+            return { ready: false, error: errorMessage }
         }
     }
-    const errorMessage = 'NCM API module unavailable';
-    console.log('NCM API 模块不可用，后续请求可能失败');
-    return { ready: false, error: errorMessage };
+    const errorMessage = 'NCM API module unavailable'
+    console.log('NCM API 模块不可用，后续请求可能失败')
+    return { ready: false, error: errorMessage }
 }

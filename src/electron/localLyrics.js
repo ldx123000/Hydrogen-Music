@@ -2,10 +2,12 @@ const fs = require('fs')
 const path = require('path')
 const iconv = require('iconv-lite')
 const { parseFile } = require('music-metadata')
+const { formatTime, timeTagSingle } = require('../shared/lrc.mjs')
 const { decodeAsfLyrics } = require('./asfLyrics')
 const { readMp4Lyrics } = require('./mp4Lyrics')
 
-const regTimeTag = /\[\d{1,3}\s*[:：\.\uFF0E\u3002,，;；\/\-_\s]\s*\d{1,2}(?:\s*[:：\.\uFF0E\u3002,，;；\/\-_\s]\s*\d{1,3})?\]/m
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true })
+const utf16BeDecoder = new TextDecoder('utf-16be')
 const sidecarExtPriority = Object.freeze({
     '.lrc': 0,
     '.txt': 1,
@@ -26,7 +28,7 @@ const wantedLyricTagIds = new Set([
 ])
 
 function hasTimedLyricText(text) {
-    return typeof text === 'string' && regTimeTag.test(text)
+    return typeof text === 'string' && timeTagSingle.test(text)
 }
 
 function normalizeLyricText(text) {
@@ -43,25 +45,12 @@ function normalizeLyricText(text) {
 }
 
 function formatLrcTimestamp(timeMs) {
-    const normalized = Math.max(0, Math.round(Number(timeMs) || 0))
-    const minutes = Math.floor(normalized / 60000)
-    const seconds = Math.floor((normalized % 60000) / 1000)
-    const milliseconds = normalized % 1000
-
-    return `[${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${String(milliseconds).padStart(3, '0')}]`
+    return formatTime(Math.max(0, Math.round(Number(timeMs) || 0)))
 }
 
 function decodeUtf16BeBuffer(buffer) {
-    const source = Buffer.from(buffer)
-    const evenLength = source.length - (source.length % 2)
-    const swapped = Buffer.allocUnsafe(evenLength)
-
-    for (let index = 0; index < evenLength; index += 2) {
-        swapped[index] = source[index + 1]
-        swapped[index + 1] = source[index]
-    }
-
-    return swapped.toString('utf16le')
+    const evenLength = buffer.length - (buffer.length % 2)
+    return utf16BeDecoder.decode(buffer.subarray(0, evenLength))
 }
 
 function detectUtf16WithoutBom(buffer) {
@@ -86,11 +75,11 @@ function detectUtf16WithoutBom(buffer) {
     return null
 }
 
-function isValidUtf8Buffer(buffer) {
+function tryDecodeUtf8(buffer) {
     try {
-        return Buffer.from(buffer.toString('utf8'), 'utf8').equals(buffer)
+        return utf8FatalDecoder.decode(buffer)
     } catch (_) {
-        return false
+        return null
     }
 }
 
@@ -113,8 +102,9 @@ function decodeLyricBuffer(buffer) {
     if (guessedUtf16 === 'utf16le') return normalizeLyricText(buffer.toString('utf16le'))
     if (guessedUtf16 === 'utf16be') return normalizeLyricText(decodeUtf16BeBuffer(buffer))
 
-    if (isValidUtf8Buffer(buffer)) {
-        return normalizeLyricText(buffer.toString('utf8'))
+    const decodedUtf8 = tryDecodeUtf8(buffer)
+    if (decodedUtf8 !== null) {
+        return normalizeLyricText(decodedUtf8)
     }
 
     return normalizeLyricText(iconv.decode(buffer, 'gb18030'))
@@ -214,10 +204,11 @@ function getCandidatePriority(candidate) {
 function getEmbeddedTagPriority(tagId) {
     const normalized = String(tagId || '').toLowerCase()
     if (!normalized) return 9
+    if (normalized.includes('unsyncedlyrics')) return 1
     if (normalized.includes('lyrics_lrc') || normalized === 'lrc' || normalized.includes('syncedlyrics') || normalized.includes('sylt')) {
         return 0
     }
-    if (normalized === 'lyrics' || normalized.includes(':lyrics') || normalized.includes('unsyncedlyrics') || normalized.includes('unsynchronisedlyrics') || normalized.includes('uslt')) {
+    if (normalized === 'lyrics' || normalized.includes(':lyrics') || normalized.includes('unsynchronisedlyrics') || normalized.includes('uslt')) {
         return 1
     }
     return 2
@@ -250,7 +241,7 @@ async function findSidecarLyricFiles(filePath, options = {}) {
         ? options.readdir
         : fs.promises.readdir.bind(fs.promises)
     const parsedPath = path.parse(filePath)
-    const baseName = parsedPath.name.toLowerCase()
+    const baseName = parsedPath.name.normalize().toLowerCase()
 
     let entries = []
     try {
@@ -263,56 +254,79 @@ async function findSidecarLyricFiles(filePath, options = {}) {
         }
     }
 
-    return entries
-        .map(entry => {
-            if (typeof entry === 'string') return { name: entry, isFile: () => true }
-            return entry
+    const matched = []
+    const exactExtensions = new Set()
+    for (const entry of entries) {
+        const name = typeof entry === 'string'
+            ? entry
+            : (entry && typeof entry.name === 'string' && typeof entry.isFile === 'function' && entry.isFile() ? entry.name : '')
+        if (!name) continue
+        const dotIndex = name.lastIndexOf('.')
+        if (dotIndex <= 0) continue
+        const extension = name.slice(dotIndex).toLowerCase()
+        if (!Object.prototype.hasOwnProperty.call(sidecarExtPriority, extension)) continue
+        const stem = name.slice(0, dotIndex)
+        if (stem.normalize().toLowerCase() !== baseName) continue
+        if (stem === parsedPath.name) exactExtensions.add(extension)
+        matched.push({
+            name,
+            path: path.join(parsedPath.dir, name),
+            extension,
+            basename: baseName,
         })
-        .filter(entry => entry && typeof entry.name === 'string' && typeof entry.isFile === 'function' && entry.isFile())
-        .map(entry => {
-            const sidecarPath = path.join(parsedPath.dir, entry.name)
-            const parsedEntry = path.parse(entry.name)
-            return {
-                name: entry.name,
-                path: sidecarPath,
-                extension: parsedEntry.ext.toLowerCase(),
-                basename: parsedEntry.name.toLowerCase(),
-            }
-        })
-        .filter(entry => entry.basename === baseName && Object.prototype.hasOwnProperty.call(sidecarExtPriority, entry.extension))
-        .sort((left, right) => {
-            const leftPriority = sidecarExtPriority[left.extension] ?? 9
-            const rightPriority = sidecarExtPriority[right.extension] ?? 9
-            if (leftPriority !== rightPriority) return leftPriority - rightPriority
-            return left.name.localeCompare(right.name)
-        })
+    }
+
+    const files = matched.filter(file => !exactExtensions.has(file.extension)
+        || file.name.slice(0, -file.extension.length) === parsedPath.name)
+    return files.sort((left, right) => {
+        const leftPriority = sidecarExtPriority[left.extension] ?? 9
+        const rightPriority = sidecarExtPriority[right.extension] ?? 9
+        if (leftPriority !== rightPriority) return leftPriority - rightPriority
+        const canonical = parsedPath.name + left.extension
+        if (left.name !== right.name) {
+            if (left.name === canonical) return -1
+            if (right.name === canonical) return 1
+        }
+        return left.name.localeCompare(right.name)
+    })
 }
 
-async function collectSidecarLyricCandidates(filePath, options = {}) {
+async function collectSidecarLyricCandidates(filePath, options = {}, stopAtTimed = false) {
     const readFile = typeof options.readFile === 'function'
         ? options.readFile
         : fs.promises.readFile.bind(fs.promises)
-    const sidecarFiles = await findSidecarLyricFiles(filePath, options)
     const candidates = []
-
-    for (const sidecar of sidecarFiles) {
+    async function readCandidate(target, extension) {
         try {
-            const buffer = await readFile(sidecar.path)
-            const text = decodeLyricBuffer(buffer)
-            if (!text) continue
-
-            candidates.push({
-                text,
-                timed: hasTimedLyricText(text),
-                sourceKind: 'sidecar',
-                extension: sidecar.extension,
-                order: candidates.length,
-            })
+            const text = decodeLyricBuffer(await readFile(target))
+            if (!text) return
+            return { text, timed: hasTimedLyricText(text), sourceKind: 'sidecar', extension, order: candidates.length }
         } catch (_) {
             // ignore unreadable sidecar lyrics
         }
     }
 
+    // 同名 .lrc 优先级最高。命中时间轴时避免为每次切歌遍历整个目录。
+    let directPath
+    let direct
+    if (stopAtTimed && !options.readdir) {
+        const { dir, name } = path.parse(filePath)
+        directPath = path.join(dir, name + '.lrc')
+        const stat = await fs.promises.lstat(directPath).catch(() => null)
+        if (stat?.isFile()) {
+            direct = await readCandidate(directPath, '.lrc')
+            if (direct?.timed) return [direct]
+        }
+    }
+
+    for (const sidecar of await findSidecarLyricFiles(filePath, options)) {
+        const candidate = direct && sidecar.path === directPath
+            ? direct
+            : await readCandidate(sidecar.path, sidecar.extension)
+        if (!candidate) continue
+        candidates.push(candidate)
+        if (candidate.timed && stopAtTimed) break
+    }
     return candidates
 }
 
@@ -362,8 +376,10 @@ async function collectEmbeddedLyricCandidates(filePath, options = {}) {
     pushCandidate(metadata.common && metadata.common.lyrics, 'common:lyrics')
 
     if (!candidates.length && !options.parseMetadata && /\.(m4a|mp4|mpeg4)$/i.test(filePath)) {
-        const lyrics = await readMp4Lyrics(filePath)
-        if (lyrics) pushCandidate(lyrics, 'lyrics')
+        try {
+            const lyrics = await readMp4Lyrics(filePath)
+            if (lyrics) pushCandidate(lyrics, 'lyrics')
+        } catch (_) {}
     }
 
     return candidates
@@ -372,7 +388,7 @@ async function collectEmbeddedLyricCandidates(filePath, options = {}) {
 async function loadLocalLyricPayload(filePath, options = {}) {
     if (!filePath || typeof filePath !== 'string') return false
 
-    const sidecarCandidates = await collectSidecarLyricCandidates(filePath, options)
+    const sidecarCandidates = await collectSidecarLyricCandidates(filePath, options, true)
     let selected = selectBestLyricCandidate(sidecarCandidates)
     // 带时间轴的外置歌词优先级最高，此时无需再打开音频解析标签。
     if (!selected?.timed) {

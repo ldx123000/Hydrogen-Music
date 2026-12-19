@@ -81,9 +81,12 @@ const playAllSongs = () => {
     playAll('siren', visibleSongs.value, { id: currentAlbumId.value || 'siren' })
 }
 
+const SIREN_ROUTE_NAMES = new Set(['siren', 'sirenAlbum'])
+
 watch(
     () => route.fullPath,
-    (newPath, oldPath) => {
+    () => {
+        if (!SIREN_ROUTE_NAMES.has(String(route.name || ''))) return
         sirenStore.setKeyword('')
         loadPageData(false)
 

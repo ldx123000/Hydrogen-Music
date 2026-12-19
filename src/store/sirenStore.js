@@ -3,17 +3,25 @@ import { getSirenAlbumDetail, getSirenAlbums, getSirenSong } from '../api/siren'
 import { normalizeSirenAlbum, normalizeSirenAlbumDetail, getSirenSourceId } from '../utils/siren'
 
 const DURATION_CACHE_KEY = 'siren_song_durations'
+const PRELOADED_ALBUMS_KEY = 'siren_preloaded_albums'
 const DURATION_FETCH_CONCURRENCY = 4
 let durations
+let preloadedAlbums
 let saveTimer
+let unloadListenerBound = false
 let albumListRequest
 const albumRequests = new Map()
 const durationTasks = new Map()
 
+function isPlainObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
 function getDurations() {
     if (durations) return durations
     try {
-        durations = JSON.parse(localStorage.getItem(DURATION_CACHE_KEY) || '{}') || {}
+        const parsed = JSON.parse(localStorage.getItem(DURATION_CACHE_KEY) || '{}')
+        durations = isPlainObject(parsed) ? parsed : {}
     } catch (error) {
         console.warn('读取塞壬歌曲时长失败:', error)
         durations = {}
@@ -21,14 +29,45 @@ function getDurations() {
     return durations
 }
 
+function getPreloadedAlbums() {
+    if (preloadedAlbums) return preloadedAlbums
+    try {
+        const parsed = JSON.parse(localStorage.getItem(PRELOADED_ALBUMS_KEY) || '[]')
+        preloadedAlbums = new Set(Array.isArray(parsed) ? parsed.map(String) : [])
+    } catch (_) {
+        preloadedAlbums = new Set()
+    }
+    return preloadedAlbums
+}
+
 function saveDurations() {
     clearTimeout(saveTimer)
     saveTimer = null
+    if (!durations) return
     try {
         localStorage.setItem(DURATION_CACHE_KEY, JSON.stringify(durations))
     } catch (error) {
         console.warn('保存塞壬歌曲时长失败:', error)
     }
+}
+
+function savePreloadedAlbums() {
+    if (!preloadedAlbums) return
+    try {
+        localStorage.setItem(PRELOADED_ALBUMS_KEY, JSON.stringify([...preloadedAlbums]))
+    } catch (_) {}
+}
+
+function scheduleSaveDurations() {
+    if (!unloadListenerBound && typeof window !== 'undefined') {
+        unloadListenerBound = true
+        const flush = () => {
+            if (saveTimer) saveDurations()
+        }
+        window.addEventListener('pagehide', flush)
+        window.addEventListener('beforeunload', flush)
+    }
+    if (!saveTimer) saveTimer = setTimeout(saveDurations, 1000)
 }
 
 function getAudioDuration(url) {
@@ -73,13 +112,14 @@ async function fillDurations(songs, isCurrent) {
                 const ms = await getAudioDuration(url)
                 if (!ms || !isCurrent()) continue
                 song.duration = song.dt = cache[id] = ms
-                if (!saveTimer) saveTimer = setTimeout(saveDurations, 1000)
+                scheduleSaveDurations()
             } catch (error) {
                 console.warn('读取塞壬歌曲时长失败:', id, error)
             }
         }
     }
     await Promise.all(Array.from({ length: Math.min(missing.length, DURATION_FETCH_CONCURRENCY) }, worker))
+    return songs.every(song => Boolean(song.duration && song.dt))
 }
 
 export const useSirenStore = defineStore('sirenStore', {
@@ -124,11 +164,17 @@ export const useSirenStore = defineStore('sirenStore', {
             this.albumLoadingById[id] = true
             this.albumErrorById[id] = ''
             const request = getSirenAlbumDetail(id, { force }).then(detail => {
-                if (albumRequests.get(id) !== request) return null
+                if (albumRequests.get(id) !== request) return this.albumDetailsById[id] || null
                 this.albumDetailsById[id] = normalizeSirenAlbumDetail(detail)
                 // 修改 Pinia 中的歌曲即可触发更新，无需反复复制所有专辑。
                 const album = this.albumDetailsById[id]
                 const task = fillDurations(album.songs, () => this.albumDetailsById[id] === album)
+                    .then(allResolved => {
+                        if (allResolved && album.songs.length > 0) {
+                            getPreloadedAlbums().add(id)
+                            savePreloadedAlbums()
+                        }
+                    })
                     .finally(() => {
                         if (durationTasks.get(id) === task) durationTasks.delete(id)
                     })
@@ -147,9 +193,10 @@ export const useSirenStore = defineStore('sirenStore', {
         },
         async preloadAllDurations(shouldContinue = () => true) {
             const albums = await this.ensureAlbums()
+            const completedAlbums = getPreloadedAlbums()
             for (const album of albums) {
                 if (!shouldContinue()) break
-                if (!album.id) continue
+                if (!album.id || completedAlbums.has(String(album.id))) continue
                 await this.ensureAlbumDetail(album.id)
                 await durationTasks.get(album.id)
             }

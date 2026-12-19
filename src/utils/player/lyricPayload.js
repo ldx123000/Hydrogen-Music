@@ -1,4 +1,4 @@
-import { timeTag, timeTagMs, formatTime } from '../../shared/lrc.mjs'
+import { getLyricText, lyricLineBreak, timeTag, timeTagMs, formatTime } from '../../shared/lrc.mjs'
 
 export function createEmptyLyric() {
     return { lrc: { lyric: '' } }
@@ -52,12 +52,7 @@ export function normalizeLyricPayload(lyric) {
     return normalized
 }
 
-export function getLyricText(value) {
-    if (typeof value === 'string') return value
-    if (!value || typeof value !== 'object') return ''
-    if (typeof value.lyric === 'string') return value.lyric
-    return ''
-}
+export { getLyricText }
 
 export function splitCombinedCloudLyricPayload(lyric) {
     const normalized = normalizeLyricPayload(lyric)
@@ -72,7 +67,7 @@ export function splitCombinedCloudLyricPayload(lyric) {
     let romanizedGroupCount = 0
     let seenTimedLine = false
 
-    for (const rawLine of originalLyricText.split(/\r?\n/)) {
+    for (const rawLine of originalLyricText.split(lyricLineBreak)) {
         const tags = [...rawLine.matchAll(timeTag)]
         if (!tags.length) {
             if (!seenTimedLine && rawLine.trim()) preludeLines.push(rawLine.trim())

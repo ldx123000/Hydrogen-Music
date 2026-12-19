@@ -1,12 +1,15 @@
 <script setup>
   import { computed, ref, watch } from 'vue'
+  import { RecycleScroller } from 'vue-virtual-scroller'
+  import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
+  import { useUserStore } from '../store/userStore'
+  import { getCloudFileId } from '../store/cloudStore'
   import { formatTime } from '../utils/time'
   import { dialogOpen, noticeOpen } from '../utils/dialog'
   import { deleteCloudSong } from '../api/cloud'
-  import { playQueueSelection } from '../utils/player/lazy'
+  import { addToList, playQueueSelection } from '../utils/player/lazy'
   import { getSongCoverUrl, withCoverParam } from '../utils/coverBackdrop'
   import { markCloudDiskSong } from '../utils/player/lyricFallback'
-  import { usePlayerStore } from '../store/playerStore'
   import { useLocalStore } from '../store/localStore'
 
   const props = defineProps({
@@ -26,29 +29,31 @@
 
   const emit = defineEmits(['refresh'])
 
-  const playerStore = usePlayerStore()
+  const userStore = useUserStore()
   const localStore = useLocalStore()
 
-  const selectedSongIds = ref(new Set())
+  const selectedFileIds = ref(new Set())
   const rows = computed(() => {
     if (!Array.isArray(props.items)) return []
     return props.items.map((item, index) => {
       const songId = String(item?.simpleSong?.id ?? '')
+      const fileId = songId ? getCloudFileId(item) : ''
       const title = item?.songName || item?.simpleSong?.name || item?.fileName || '未知文件'
       const fileName = String(item?.fileName || '').trim()
       return {
         item,
         songId,
-        key: String(item?.simpleSong?.id || item?.id || item?.songId || item?.fileName || `cloud-${index}`),
+        fileId,
+        key: fileId || `cloud-${index}`,
+        // 封面高 40px。最后一行无需分隔线和上下间隔。
+        rowHeight: index === props.items.length - 1 ? 40 : 61,
         title,
         secondaryName: fileName && fileName !== String(title).trim() ? `(${fileName})` : '',
-        cover: withCoverParam(getSongCoverUrl(item?.simpleSong), 90),
-        time: formatTime(item.addTime, 'YYYY-MM-DD HH:mm:ss'),
-        size: `${(Number(item?.fileSize || 0) / 1024 / 1024).toFixed(1)}MB`,
+        get cover() { return withCoverParam(getSongCoverUrl(item?.simpleSong), 90) },
       }
     })
   })
-  const hasSelection = computed(() => selectedSongIds.value.size != 0)
+  const hasSelection = computed(() => selectedFileIds.value.size != 0)
   const emptyTitle = computed(() => `${props.categoryName || '当前分类'}暂无文件`)
 
   watch(() => props.categoryKey, () => {
@@ -57,25 +62,24 @@
 
   watch(rows, items => {
     if (!hasSelection.value) return
-    const visibleSongIds = new Set(items.map(row => row.songId))
-    for (const id of selectedSongIds.value) {
-      if (!visibleSongIds.has(id)) selectedSongIds.value.delete(id)
+    const visibleFileIds = new Set(items.map(row => row.fileId))
+    for (const id of selectedFileIds.value) {
+      if (!visibleFileIds.has(id)) selectedFileIds.value.delete(id)
     }
   })
 
-  function fileEdit(songId) {
-    if (!songId) return
-
-    if (!selectedSongIds.value.delete(songId)) selectedSongIds.value.add(songId)
+  function fileEdit(fileId) {
+    if (!fileId) return
+    if (!selectedFileIds.value.delete(fileId)) selectedFileIds.value.add(fileId)
   }
 
   function clearSelect() {
-    selectedSongIds.value.clear()
+    selectedFileIds.value.clear()
   }
 
   function getSelectedSongs() {
     return rows.value
-      .filter(row => selectedSongIds.value.has(row.songId))
+      .filter(row => selectedFileIds.value.has(row.fileId))
       .map(getPlayableCloudSong)
       .filter(Boolean)
   }
@@ -91,50 +95,45 @@
     clearSelect()
   }
 
-  function deleteFile(flag) {
-    if (!flag || selectedSongIds.value.size == 0) return
-
-    const params = {
-      id: Array.from(selectedSongIds.value).join(','),
-    }
-
-    deleteCloudSong(params).then(result => {
-      if (result?.code == 200) {
-        clearSelect()
-        emit('refresh')
-      } else {
-        noticeOpen('删除失败', 2)
+  let deleting = false
+  function deleteFileConfirm() {
+    const account = userStore.user
+    if (deleting || !account?.userId || !hasSelection.value) return
+    const ids = [...selectedFileIds.value]
+    dialogOpen('确认删除', '您确定要从云盘中删除歌曲吗？', async confirmed => {
+      if (!confirmed || deleting || account !== userStore.user || !ids.every(id => selectedFileIds.value.has(id))) return
+      deleting = true
+      try {
+        const result = await deleteCloudSong({ id: ids.join(',') })
+        if (account !== userStore.user) return
+        if (result?.code != 200) return noticeOpen('删除失败', 2)
+        ids.forEach(id => selectedFileIds.value.delete(id))
+        emit('refresh', { force: true })
+      } catch {
+        if (account === userStore.user) noticeOpen('删除失败', 2)
+      } finally {
+        deleting = false
       }
-    }).catch(() => {
-      noticeOpen('删除失败', 2)
     })
   }
 
-  function deleteFileConfirm() {
-    if (!hasSelection.value) return
-    dialogOpen('确认删除', '您确定要从云盘中删除歌曲吗？', deleteFile)
-  }
-
-  async function play(songId) {
-    if (!songId) return
-
+  async function play(fileId) {
     const playableItems = rows.value.filter(row => row.songId)
-    const playIndex = playableItems.findIndex(row => row.songId === songId)
-    if (playIndex == -1) return
+    const playIndex = playableItems.findIndex(row => row.fileId === fileId)
+    if (playIndex === -1) return
 
-    playerStore.songList = playableItems.map(getPlayableCloudSong).filter(Boolean)
-    await playQueueSelection(songId, playIndex)
+    addToList('cloud', playableItems.map(getPlayableCloudSong), { id: 'cloud' }, { persist: false })
+    await playQueueSelection(playableItems[playIndex].songId, playIndex)
   }
 </script>
 
 <template>
   <div class="file-container">
-    <div class="file-list" :class="{ 'file-list-selected': hasSelection }">
-      <template v-if="rows.length">
-        <div v-for="row in rows" :key="row.key" v-memo="[row, selectedSongIds.has(row.songId)]"
-          class="list-item" @dblclick="play(row.songId)">
+    <RecycleScroller v-if="rows.length" class="file-list" :class="{ 'file-list-selected': hasSelection }"
+      :items="rows" key-field="key" size-field="rowHeight" v-slot="{ item: row, index }">
+        <div class="list-item" :class="{ 'last-row': index === rows.length - 1 }" @dblclick="play(row.fileId)">
           <div class="item-info">
-            <div class="item-img" :class="{ disabled: !row.songId }" @click="fileEdit(row.songId)">
+            <div class="item-img" :class="{ disabled: !row.songId }" @click="fileEdit(row.fileId)">
               <img v-if="row.cover" v-lazy :src="row.cover" alt="">
               <div v-else class="item-img-empty">NO COVER</div>
             </div>
@@ -143,22 +142,23 @@
                 <span class="item-name2" v-if="row.secondaryName">&nbsp;{{ row.secondaryName }}</span>
               </div>
               <div class="item-other">
-                <span class="item-time">{{ row.time }}</span>
-                <span class="item-size">{{ row.size }}</span>
+                <span class="item-time">{{ formatTime(row.item.addTime, 'YYYY-MM-DD HH:mm:ss') }}</span>
+                <span class="item-size">{{ (Number(row.item.fileSize || 0) / 1024 / 1024).toFixed(1) }}MB</span>
               </div>
             </div>
           </div>
           <div
             v-if="row.songId"
             class="item-check"
-            :class="{ 'item-check-selected': selectedSongIds.has(row.songId) }"
-            @click="fileEdit(row.songId)"
+            :class="{ 'item-check-selected': selectedFileIds.has(row.fileId) }"
+            @click="fileEdit(row.fileId)"
           >
             <svg t="1671452723182" class="icon" viewBox="-150 -387 1798 1798" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="1965" width="200" height="200"><path d="M618.396098 1024L0 403.605854l140.862439-141.861464 477.533659 479.531708L1357.674146 0 1498.536585 140.862439l-880.140487 883.137561z" p-id="1966" fill="#ffffff"></path></svg>
           </div>
         </div>
-      </template>
-      <div v-else class="file-empty">
+    </RecycleScroller>
+    <div v-else class="file-list">
+      <div class="file-empty">
         <span class="empty-title">{{ emptyTitle }}</span>
       </div>
     </div>
@@ -204,7 +204,7 @@
             flex-direction: row;
             justify-content: space-between;
             align-items: center;
-            &:last-child{
+            &.last-row{
                 margin-bottom: 0;
                 padding-bottom: 0;
                 border-bottom: none;

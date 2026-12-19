@@ -1,5 +1,7 @@
+const { isDeepStrictEqual } = require('node:util')
 const { Menu, globalShortcut, app } = require('electron')
 const { getDefaultSettings } = require('../shared/settingsSchema.mjs')
+const { getMainWindow, sendToMainWindow } = require('./mainWindowBridge')
 
 const controls = [
     ['play', '播放/暂停', 'music-playing-control'],
@@ -12,31 +14,46 @@ const controls = [
 ]
 
 let menuControls = []
+let lastSongInfo = null
 
-function updateApplicationMenu(win, app, songInfo) {
-    const play = () => win.webContents.send('music-playing-control')
+function sendToWindow(win, channel, ...args) {
+    const target = win && !win.isDestroyed?.() ? win : getMainWindow()
+    if (!target?.webContents || target.webContents.isDestroyed?.()) {
+        return sendToMainWindow(channel, ...args)
+    }
+    target.webContents.send(channel, ...args)
+    return true
+}
+
+function updateApplicationMenu(win, appRef = app, songInfo = lastSongInfo) {
+    if (songInfo !== undefined) lastSongInfo = songInfo
+    const activeSongInfo = songInfo ?? lastSongInfo
+    const play = () => sendToWindow(win, 'music-playing-control')
     const musicSubmenu = []
-    if (songInfo?.name && songInfo.artist) {
-        musicSubmenu.push({ label: '♪ ' + songInfo.name + ' - ' + songInfo.artist, enabled: false }, { type: 'separator' })
+    if (activeSongInfo?.name && activeSongInfo.artist) {
+        musicSubmenu.push(
+            { label: '♪ ' + activeSongInfo.name + ' - ' + activeSongInfo.artist, enabled: false },
+            { type: 'separator' },
+        )
     }
     musicSubmenu.push(
         { label: '播放/暂停', accelerator: 'Space', click: play },
         { label: '播放/暂停', accelerator: 'F5', click: play },
         ...menuControls.map(({ label, accelerator, click }) => ({ label, accelerator, click })),
-        { label: '隐藏播放器', accelerator: 'Escape', click: () => win.webContents.send('hide-player') }
+        { label: '隐藏播放器', accelerator: 'Escape', click: () => sendToWindow(win, 'hide-player') },
     )
 
     const menuTemplate = [
-        ...(process.platform === 'darwin' && app ? [{
-            label: app.getName ? app.getName() : 'Hydrogen Music',
+        ...(process.platform === 'darwin' && appRef ? [{
+            label: appRef.getName ? appRef.getName() : 'Hydrogen Music',
             submenu: [
                 { role: 'about' },
-                { role: 'quit' }
-            ]
+                { role: 'quit' },
+            ],
         }] : []),
         {
             label: '音乐',
-            submenu: musicSubmenu
+            submenu: musicSubmenu,
         },
         {
             label: '编辑',
@@ -53,9 +70,9 @@ function updateApplicationMenu(win, app, songInfo) {
                 ] : [
                     { label: '删除', role: 'delete' },
                     { type: 'separator' },
-                    { label: '全选', role: 'selectAll' }
-                ])
-            ]
+                    { label: '全选', role: 'selectAll' },
+                ]),
+            ],
         },
         {
             label: '窗口',
@@ -68,36 +85,46 @@ function updateApplicationMenu(win, app, songInfo) {
                 { type: 'separator' },
                 { role: 'togglefullscreen', label: '切换全屏' },
                 { type: 'separator' },
-                { role: 'front', label: '置顶' }
-            ]
-        }
-    ];
+                { role: 'front', label: '置顶' },
+            ],
+        },
+    ]
     Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate))
 }
 
 // 切歌只更新菜单文字。快捷键仅在启动或变更设置时读取，菜单与全局快捷键共用命令。
 module.exports = function registerShortcuts(win, store, settings = store.get('settings')) {
-    if (!settings?.shortcuts) return
+    if (!settings) return
 
-    const keys = new Map(settings.shortcuts.map(item => [item.id, item]))
-    const missing = getDefaultSettings().shortcuts.filter(item => !keys.has(item.id))
-    if (missing.length) {
-        for (const item of missing) keys.set(item.id, item)
-        store.set('settings.shortcuts', [...settings.shortcuts, ...missing])
+    const saved = Array.isArray(settings.shortcuts) ? settings.shortcuts : []
+    const keys = new Map(getDefaultSettings().shortcuts.map(item => [item.id, item]))
+    for (const item of saved) {
+        const target = keys.get(item?.id)
+        if (!target) continue
+        for (const field of ['name', 'shortcut', 'globalShortcut']) {
+            if (typeof item[field] === 'string') target[field] = item[field]
+        }
     }
+    const shortcuts = [...keys.values()]
+    if (!isDeepStrictEqual(settings.shortcuts, shortcuts)) store.set('settings.shortcuts', shortcuts)
     menuControls = controls.map(([id, label, ...command]) => ({
         label,
         accelerator: keys.get(id).shortcut,
         global: keys.get(id).globalShortcut,
-        click: () => win.webContents.send(...command),
+        click: () => sendToWindow(win, ...command),
     }))
     try {
-        updateApplicationMenu(win, app)
+        updateApplicationMenu(win, app, lastSongInfo)
     } catch (error) {
         console.error('创建应用菜单失败:', error)
     }
     globalShortcut.unregisterAll()
-    globalShortcut.register('CommandOrControl+Shift+F12', () => win.webContents.openDevTools({ mode: 'detach' }))
+    globalShortcut.register('CommandOrControl+Shift+F12', () => {
+        const target = win && !win.isDestroyed?.() ? win : getMainWindow()
+        if (target?.webContents && !target.webContents.isDestroyed?.()) {
+            target.webContents.openDevTools({ mode: 'detach' })
+        }
+    })
     if (!settings.other?.globalShortcuts) return
     for (const item of menuControls) {
         if (!item.global) continue

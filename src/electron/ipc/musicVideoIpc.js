@@ -73,7 +73,20 @@ async function downloadVideo(url, option, destination, signal, onDownloadProgres
     }
 }
 
-function registerMusicVideoIpc({ ipcMain, win, settingsStore, musicVideoStore }) {
+function registerMusicVideoIpc({ ipcMain, win, getWindow, settingsStore, musicVideoStore }) {
+    const resolveWindow = typeof getWindow === 'function' ? getWindow : () => win
+    const sendProgress = progress => {
+        const activeWin = resolveWindow()
+        if (!activeWin || activeWin.isDestroyed?.()) return
+        if (!activeWin.webContents || activeWin.webContents.isDestroyed?.()) return
+        activeWin.webContents.send('download-video-progress', progress)
+        try { activeWin.setProgressBar(progress / 100) } catch (_) {}
+    }
+    const clearProgressBar = () => {
+        const activeWin = resolveWindow()
+        if (!activeWin || activeWin.isDestroyed?.()) return
+        try { activeWin.setProgressBar(-1) } catch (_) {}
+    }
     let active
     let videos
     const getRoots = () => getVideoStorageRoots(settingsStore.get('settings.local.videoFolder'))
@@ -93,7 +106,14 @@ function registerMusicVideoIpc({ ipcMain, win, settingsStore, musicVideoStore })
     }
 
     function save(params, file) {
-        const timing = params.timing ? JSON.parse(params.timing) : null
+        let timing = null
+        if (params.timing) {
+            if (typeof params.timing === 'string') {
+                try { timing = JSON.parse(params.timing) } catch (_) { timing = null }
+            } else if (Array.isArray(params.timing)) {
+                timing = params.timing
+            }
+        }
         const next = list().filter(video => video.id != params.id)
         next.push({ ...params, path: file, timing })
         replace(next)
@@ -129,8 +149,7 @@ function registerMusicVideoIpc({ ipcMain, win, settingsStore, musicVideoStore })
             await downloadVideo(url.toString(), request.option, destination, signal, ({ loaded, total }) => {
                 if (active?.controller !== controller || signal.aborted) return
                 const progress = total ? Math.round(loaded / total * 100) : 0
-                win.webContents.send('download-video-progress', progress)
-                win.setProgressBar(progress / 100)
+                sendProgress(progress)
             })
             signal.throwIfAborted()
             save(params, destination)
@@ -142,19 +161,24 @@ function registerMusicVideoIpc({ ipcMain, win, settingsStore, musicVideoStore })
         } finally {
             if (active?.controller === controller) {
                 active = null
-                win.setProgressBar(-1)
+                clearProgressBar()
             }
         }
     })
 
-    ipcMain.handle('music-video-isexists', async (_event, { id }) => {
+    ipcMain.handle('music-video-isexists', async (_event, payload = {}) => {
+        const id = payload?.id
         if (id == null || id === '') return false
-        const index = list().findIndex(video => video.id == id)
-        const video = list()[index]
+        const snapshot = list()
+        const index = snapshot.findIndex(video => video.id == id)
+        const video = snapshot[index]
         if (!video?.path) return false
         const file = path.resolve(video.path)
-        if (!(await isFile(file)) || list()[index] !== video) return false
-        return { data: { ...video, path: file }, index }
+        if (!(await isFile(file))) return false
+        const current = list()
+        const currentIndex = current === snapshot ? index : current.indexOf(video)
+        if (currentIndex < 0) return false
+        return { data: { ...video, path: file }, index: currentIndex }
     })
 
     ipcMain.handle('clear-unused-video', async () => {

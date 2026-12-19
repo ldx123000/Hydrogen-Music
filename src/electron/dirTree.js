@@ -68,8 +68,20 @@ function createProgressReporter(onProgress) {
     }
 }
 
-function sidecarKey(name) {
-    return process.platform === 'linux' ? name : name.toLowerCase()
+function indexSidecars(entries) {
+    const exact = new Map()
+    const folded = new Map()
+    for (const entry of entries) {
+        if (!entry.isFile() || !/\.(json|lrc)$/i.test(entry.name)) continue
+        const { name, ext } = path.parse(entry.name)
+        const key = name + ext.toLowerCase()
+        if (!exact.has(key) || entry.name === key) exact.set(key, entry.name)
+        const lower = key.normalize().toLowerCase()
+        if (!folded.has(lower)) folded.set(lower, key)
+    }
+    // 扩展名忽略大小写，同一目录内的 A.wav 和 a.wav 各自优先匹配原名。
+    if (!exact.size) return null
+    return key => exact.get(key) ?? exact.get(folded.get(key.normalize().toLowerCase()))
 }
 
 function fileStamp(stat) {
@@ -77,29 +89,31 @@ function fileStamp(stat) {
 }
 
 // 音频缺失的标题、歌手或专辑可能来自同名 JSON 和 LRC。替换、添加、移除都要使缓存失效。
-async function sidecarStamp(filePath, names) {
+async function sidecarStamp(filePath, findSidecar) {
     const { dir, name } = path.parse(filePath)
     let stamp = ''
     for (const ext of ['.json', '.lrc']) {
-        const filename = name + ext
-        if (!names.has(sidecarKey(filename))) continue
+        const actualFilename = findSidecar(name + ext)
+        if (!actualFilename) continue
         try {
-            stamp += ext + fileStamp(await fsp.stat(path.join(dir, filename)))
+            stamp += ext + fileStamp(await fsp.stat(path.join(dir, actualFilename)))
         } catch (error) {
-            console.warn('读取附加文件状态失败:', filename, error)
+            console.warn('读取附加文件状态失败:', actualFilename, error)
             return null
         }
     }
     return stamp
 }
 
-async function enrichMetadataFromSidecars(filePath, metadata, names) {
-    const complete = () => metadata.common.title?.trim() && metadata.common.album?.trim() && metadata.common.artists?.length
-    if (complete()) return true
+function hasCompleteTags(common) {
+    return common.title?.trim() && common.album?.trim() && common.artists?.length
+}
+
+async function enrichMetadataFromSidecars(filePath, metadata, findSidecar) {
     let valid = true
     const parsedPath = path.parse(filePath)
-    const metaName = parsedPath.name + '.json'
-    if (names.has(sidecarKey(metaName))) {
+    const metaName = findSidecar(parsedPath.name + '.json')
+    if (metaName) {
         try {
             const metaRaw = await fsp.readFile(path.join(parsedPath.dir, metaName), 'utf8')
             const meta = JSON.parse(metaRaw)
@@ -118,8 +132,8 @@ async function enrichMetadataFromSidecars(filePath, metadata, names) {
         }
     }
 
-    const lrcName = parsedPath.name + '.lrc'
-    if (complete() || !names.has(sidecarKey(lrcName))) return valid
+    const lrcName = findSidecar(parsedPath.name + '.lrc')
+    if (hasCompleteTags(metadata.common) || !lrcName) return valid
     const lrcPath = path.join(parsedPath.dir, lrcName)
 
     try {
@@ -150,16 +164,23 @@ async function enrichMetadataFromSidecars(filePath, metadata, names) {
     return valid
 }
 
-async function createMusicFileNode(filePath, fileName, names, previous) {
+async function createMusicFileNode(filePath, fileName, findSidecar, previous) {
     const fileStat = await fsp.stat(filePath)
-    const sidecars = names.size ? await sidecarStamp(filePath, names) : ''
-    const stamp = sidecars === null ? null : fileStamp(fileStat) + sidecars
-    if (stamp && previous?.scanStamp === stamp) return previous
+    const audioStamp = fileStamp(fileStat)
+    // 旧缓存把附加文件信息拼在音频指纹之后，刷新时保留原曲目 ID。
+    const priorAudio = previous?.audioStamp ?? previous?.scanStamp?.split(/\.(?:json|lrc)/, 1)[0]
+    const sameAudio = priorAudio === audioStamp
+    let sidecars
+    if (sameAudio) {
+        if (previous.audioStamp && previous.sidecarStamp === undefined) return previous
+        sidecars = findSidecar ? await sidecarStamp(filePath, findSidecar) : ''
+        if (sidecars !== null && (previous.sidecarStamp === sidecars || previous.scanStamp === audioStamp + sidecars)) return previous
+    }
 
     const ext = path.extname(fileName)
 
     const baseNode = {
-        id: nanoid(),
+        id: sameAudio ? previous.id : nanoid(),
         name: fileName,
         dirPath: filePath,
         modifiedTime: fileStat.mtimeMs,
@@ -169,7 +190,13 @@ async function createMusicFileNode(filePath, fileName, names, previous) {
         const metadata = await parseFile(filePath, { skipCovers: true })
         // A single artist credit is not listed in `artists`; fall back to the credit.
         metadata.common.artists = metadata.common.getArtists()
-        if (await enrichMetadataFromSidecars(filePath, metadata, names)) baseNode.scanStamp = stamp
+        baseNode.audioStamp = audioStamp
+        // 标签齐全时不依赖附加文件。空串表示暂时没有附加文件，null 表示读取失败需重试。
+        if (!hasCompleteTags(metadata.common)) {
+            if (sidecars === undefined) sidecars = findSidecar ? await sidecarStamp(filePath, findSidecar) : ''
+            const valid = !findSidecar || await enrichMetadataFromSidecars(filePath, metadata, findSidecar)
+            baseNode.sidecarStamp = valid ? sidecars : null
+        }
 
         baseNode.common = {
             localTitle: path.basename(filePath, ext),
@@ -215,22 +242,19 @@ async function createMusicFileNode(filePath, fileName, names, previous) {
 }
 
 // 每个目录只读一次。按原顺序领取文件，限制 stat、标签和附加文件的总并发数。
-async function scanDirectory(dirPath, name, progress, current, previous) {
+async function scanDirectory(dirPath, name, progress, current, previous, unavailable) {
     const dirTree = createFolderNode(name, dirPath)
     const metadata = createFolderNode(name, dirPath)
     let entries
     try {
         entries = await fsp.readdir(dirPath, { withFileTypes: true })
     } catch (error) {
+        unavailable.push(dirPath)
         console.error('读取目录失败:', dirPath, error)
         return { dirTree, metadata }
     }
 
-    const names = new Set()
-    for (const { name } of entries) {
-        if (!/\.(json|lrc)$/i.test(name)) continue
-        names.add(sidecarKey(name))
-    }
+    const findSidecar = indexSidecars(entries)
     const sameFolder = previous?.type === 'folder' && previous.dirPath === dirPath
     const prior = sameFolder ? previous.children : []
     const byName = new Map(prior.map(child => [child.name, child]))
@@ -239,7 +263,7 @@ async function scanDirectory(dirPath, name, progress, current, previous) {
     for (const [index, entry] of entries.entries()) {
         if (!current()) break
         if (entry.isDirectory()) {
-            const child = await scanDirectory(path.join(dirPath, entry.name), entry.name, progress, current, byName.get(entry.name))
+            const child = await scanDirectory(path.join(dirPath, entry.name), entry.name, progress, current, byName.get(entry.name), unavailable)
             dirTree.children.push(child.dirTree)
             nodes[index] = child.metadata
         } else if (entry.isFile() && MUSIC_TYPES.has(path.extname(entry.name).toLowerCase())) {
@@ -254,7 +278,7 @@ async function scanDirectory(dirPath, name, progress, current, previous) {
             const fileName = entries[index].name
             const filePath = path.join(dirPath, fileName)
             try {
-                nodes[index] = await createMusicFileNode(filePath, fileName, names, byName.get(fileName))
+                nodes[index] = await createMusicFileNode(filePath, fileName, findSidecar, byName.get(fileName))
                 progress.increment()
             } catch (error) {
                 console.warn('处理文件失败:', filePath, error)
@@ -269,9 +293,10 @@ async function scanDirectory(dirPath, name, progress, current, previous) {
 }
 
 module.exports = async function scanLocalMusicTree(baseDir, onProgress, current = () => true, previous) {
-    const resolvedPath = path.resolve(__dirname, baseDir)
+    const resolvedPath = path.resolve(baseDir)
     const progress = createProgressReporter(onProgress)
-    const result = await scanDirectory(resolvedPath, baseDir, progress, current, previous)
+    const unavailable = []
+    const result = await scanDirectory(resolvedPath, baseDir, progress, current, previous, unavailable)
     progress.flush()
-    return { ...result, count: progress.getCount() }
+    return { ...result, count: progress.getCount(), unavailable }
 }

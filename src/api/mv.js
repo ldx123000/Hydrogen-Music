@@ -5,13 +5,11 @@ import request from "../utils/request";
  * 说明 : 调用此接口,可获取收藏的 MV 列表
  * @returns 
  */
- export function getUserSubMV() {
+ export function getUserSubMV(params = {}) {
     return request({
         url: '/mv/sublist',
         method: 'get',
-        params: {
-            // timestamp: new Date().getTime(),
-        }
+        params,
     })
 }
 

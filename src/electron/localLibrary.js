@@ -3,12 +3,11 @@ const scanLocalMusicTree = require('./dirTree')
 const CACHE_VERSION = 3
 
 // 缓存中每首歌只保存一次。目录、歌手、专辑和搜索索引在渲染进程共享同一批歌曲。
-function readCache(cache, key, roots) {
+function readCache(cache, key) {
     const saved = cache.get(key)
     if (!saved || ![2, CACHE_VERSION].includes(saved.cacheVersion)) return null
     const { dirTree, localFilesMetadata, count } = saved
-    if (!localFilesMetadata || !Array.isArray(dirTree) || dirTree.length !== roots.length ||
-        !dirTree.every((folder, index) => folder.name === roots[index])) return null
+    if (!Array.isArray(localFilesMetadata) || !Array.isArray(dirTree) || dirTree.length !== localFilesMetadata.length) return null
 
     if (saved.cacheVersion === CACHE_VERSION) return saved
     // 沿用已有扫描结果和歌曲 ID，首次读取时去除重复的曲库副本。
@@ -27,25 +26,41 @@ function createLocalLibrary(cache, scan = scanLocalMusicTree) {
             if (pending && pending.length === roots.length && pending.every((root, i) => root === roots[i])) return
             active.delete(type)
         }
-        const cached = readCache(cache, key, roots)
-        if (!refresh && cached) return { ...cached, type }
+        const saved = readCache(cache, key)
+        const cached = saved?.dirTree.length === roots.length &&
+            saved.dirTree.every((folder, index) => folder.name === roots[index]) ? saved : null
+        if (!refresh && cached && !cached.needsRefresh) return { ...cached, type }
 
+        // 根目录增删或重排时，仍按路径复用保留目录的扫描结果。
+        const previousRoots = saved && !cached
+            ? new Map(saved.dirTree.map((folder, i) => [folder.name, saved.localFilesMetadata[i]]))
+            : null
         const request = [...roots]
         active.set(type, request)
         const current = () => active.get(type) === request
         const result = { cacheVersion: CACHE_VERSION, dirTree: [], localFilesMetadata: [], count: 0 }
+        const unavailable = []
         try {
             for (const [index, root] of roots.entries()) {
                 const scanned = await scan(root, count => {
                     if (current()) onProgress?.(result.count + count)
-                }, current, cached?.localFilesMetadata[index])
+                }, current, cached?.localFilesMetadata[index] ?? previousRoots?.get(root))
                 if (!current()) return
+                if (scanned.unavailable?.length) unavailable.push(...scanned.unavailable)
                 result.dirTree.push(scanned.dirTree)
                 result.localFilesMetadata.push(scanned.metadata)
                 result.count += scanned.count
             }
+            if (unavailable.length) {
+                // 保留上次完整快照，下次启动时重试，避免把暂时离线的目录当成空目录。
+                if (cached && !cached.needsRefresh) cache.set(key, { ...cached, needsRefresh: true })
+                if (result.dirTree.every(folder => unavailable.includes(folder.dirPath))) {
+                    return { type, error: '无法读取音乐目录' }
+                }
+                return { ...result, type, unavailable }
+            }
             // 扫描器只在整个目录树未变时返回原节点。
-            if (!cached || result.localFilesMetadata.some((folder, i) => folder !== cached.localFilesMetadata[i])) {
+            if (!cached || cached.needsRefresh || result.localFilesMetadata.some((folder, i) => folder !== cached.localFilesMetadata[i])) {
                 cache.set(key, result)
             }
             return { ...result, type }
@@ -54,9 +69,9 @@ function createLocalLibrary(cache, scan = scanLocalMusicTree) {
         }
     }
 
-    function clear(type) {
+    function clear(type, keepCache = false) {
         active.delete(type)
-        cache.delete('localFiles.' + type)
+        if (!keepCache) cache.delete('localFiles.' + type)
     }
 
     return { load, clear }

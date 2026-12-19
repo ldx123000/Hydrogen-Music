@@ -33,7 +33,7 @@ const isTrustedAudioFetchUrl = urlObj => {
         || hostname.endsWith('.vod.126.net')
 }
 
-const buildTrustedResourceError = (error, url) => {
+const formatTrustedResourceErrorMessage = (error, url) => {
     const status = error?.response?.status
     const statusText = error?.response?.statusText
     const code = error?.code
@@ -44,18 +44,19 @@ const buildTrustedResourceError = (error, url) => {
     if (code) messageParts.push(`code=${code}`)
     if (url) messageParts.push(`url=${url}`)
 
-    return new Error(messageParts.join(' '))
+    return messageParts.join(' ')
 }
+
+const buildTrustedResourceError = (error, url) => new Error(formatTrustedResourceErrorMessage(error, url))
 
 const buildTrustedResourceErrorPayload = (error, url) => {
     const status = error?.response?.status
     const statusText = error?.response?.statusText
     const code = error?.code
-    const message = buildTrustedResourceError(error, url).message
 
     return {
         [trustedResourceErrorMarker]: true,
-        message,
+        message: formatTrustedResourceErrorMessage(error, url),
         ...(status ? { status } : {}),
         ...(statusText ? { statusText } : {}),
         ...(code ? { code } : {}),
@@ -204,8 +205,14 @@ function registerRemoteMediaIpc({ ipcMain }) {
         }
 
         const headers = normalizeRequestHeaders(option.headers, audioMetadataHeaderNames)
+        let hasAccept = false
+        for (const key of Object.keys(headers)) {
+            const lower = key.toLowerCase()
+            if (lower === 'range') delete headers[key]
+            else if (lower === 'accept') hasAccept = true
+        }
         headers.Range = `bytes=0-${remoteAudioMetadataMaxBytes - 1}`
-        if (!headers.Accept && !headers.accept) headers.Accept = 'audio/*,*/*'
+        if (!hasAccept) headers.Accept = 'audio/*,*/*'
 
         const response = await requestWithTransientRetry({
             url: parsedUrl.toString(),

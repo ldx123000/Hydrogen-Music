@@ -7,6 +7,7 @@ const COMMON_SKIP_SELECTORS = [
     '.ignore-opencc',
     '[data-opencc-ignore="true"]',
 ]
+const COMMON_SKIP_SELECTOR = COMMON_SKIP_SELECTORS.join(',')
 const TEXT_SKIP_SELECTOR = [
     ...COMMON_SKIP_SELECTORS,
     'textarea',
@@ -18,9 +19,11 @@ const TEXT_SKIP_SELECTOR = [
     'samp',
     '[contenteditable="true"]',
 ].join(',')
-const ATTRIBUTE_SKIP_SELECTOR = COMMON_SKIP_SELECTORS.join(',')
 const CONVERTIBLE_ATTRIBUTES = ['placeholder', 'title', 'aria-label', 'alt']
 const TRADITIONAL_TEXT_TARGETS = new Set(['hk', 'tw', 'twp', 't'])
+const CHINESE_CHAR_PATTERN = /[\u3400-\u9fff\uf900-\ufaff]/
+const HK_FONT_PATTERN = /[\u6e2f\u6fb3]|\b(Hong\s*Kong|Macau|Macao)\b|(?:[A-Za-z]|^|[-_\s])(?:HK|MO)(?:[-_\s]|$)/i
+const TW_FONT_PATTERN = /[\u7e41\u50b3\u81fa\u53f0]|\b(Traditional|Taiwan)\b|(?:[A-Za-z]|^|[-_\s])(?:TC|TW)(?:[-_\s]|$)/i
 
 let enabled = false
 let currentTarget = ''
@@ -31,12 +34,10 @@ let openccModulePromise = null
 let modeToken = 0
 let originalHtmlLang = null
 const originalTextByNode = new WeakMap()
-const convertedTextNodes = new Set()
 const originalAttributesByElement = new WeakMap()
-const convertedAttributeElements = new Set()
 
 function hasChineseText(text) {
-    return /[\u3400-\u9fff\uf900-\ufaff]/.test(String(text || ''))
+    return CHINESE_CHAR_PATTERN.test(String(text || ''))
 }
 
 function normalizeFontText(...parts) {
@@ -51,30 +52,11 @@ function loadOpenCCModule() {
     return openccModulePromise
 }
 
-function hasSeparatedLatinToken(text, token) {
-    return new RegExp(`[A-Za-z]${token}(?:[-_\\s]|$)|(?:^|[-_\\s])${token}(?:[-_\\s]|$)`, 'i').test(text)
-}
-
 function getTraditionalTextTargetForFont(fontName = '', fontLabel = '') {
     const text = normalizeFontText(fontName, fontLabel)
     if (!text) return ''
-
-    if (
-        /[\u6e2f\u6fb3]|\b(Hong\s*Kong|Macau|Macao)\b/i.test(text)
-        || hasSeparatedLatinToken(text, 'HK')
-        || hasSeparatedLatinToken(text, 'MO')
-    ) {
-        return 'hk'
-    }
-
-    if (
-        /[\u7e41\u50b3\u81fa\u53f0]|\b(Traditional|Taiwan)\b/i.test(text)
-        || hasSeparatedLatinToken(text, 'TC')
-        || hasSeparatedLatinToken(text, 'TW')
-    ) {
-        return 'twp'
-    }
-
+    if (HK_FONT_PATTERN.test(text)) return 'hk'
+    if (TW_FONT_PATTERN.test(text)) return 'twp'
     return ''
 }
 
@@ -85,40 +67,36 @@ function getRootElement() {
 
 function getElementForNode(node) {
     if (!node) return null
-    if (node.nodeType === Node.ELEMENT_NODE) return node
+    if (node.nodeType === 1) return node
     return node.parentElement || null
 }
 
 function shouldSkipTextNode(node) {
     const element = getElementForNode(node)
-    return !element || !!element.closest(TEXT_SKIP_SELECTOR)
+    return !element || !!element.closest?.(TEXT_SKIP_SELECTOR)
 }
 
 function shouldSkipElementAttributes(element) {
-    return !element || !!element.closest(ATTRIBUTE_SKIP_SELECTOR)
+    return !element || !!element.closest?.(COMMON_SKIP_SELECTOR)
 }
 
 function convertTextNode(node) {
-    if (!enabled || !converter || !node || node.nodeType !== Node.TEXT_NODE || shouldSkipTextNode(node)) return
+    if (!enabled || !converter || !node || node.nodeType !== 3 || shouldSkipTextNode(node)) return
 
     const currentText = node.nodeValue || ''
     if (!hasChineseText(currentText)) return
 
-    const previousOriginal = originalTextByNode.get(node)
-    if (previousOriginal !== undefined && currentText === converter(previousOriginal)) return
+    const record = originalTextByNode.get(node)
+    if (record && currentText === record.converted) return
 
     const originalText = currentText
     const convertedText = converter(originalText)
     if (convertedText === originalText) {
-        if (previousOriginal !== undefined) {
-            originalTextByNode.delete(node)
-            convertedTextNodes.delete(node)
-        }
+        if (record) originalTextByNode.delete(node)
         return
     }
 
-    originalTextByNode.set(node, originalText)
-    convertedTextNodes.add(node)
+    originalTextByNode.set(node, { original: originalText, converted: convertedText })
     applyingConversion = true
     try {
         node.nodeValue = convertedText
@@ -127,28 +105,30 @@ function convertTextNode(node) {
     }
 }
 
-function convertElementAttributes(element) {
-    if (!enabled || !converter || !element || element.nodeType !== Node.ELEMENT_NODE || shouldSkipElementAttributes(element)) return
+function convertElementAttributes(element, skipAncestorCheck = false) {
+    if (!enabled || !converter || !element || element.nodeType !== 1) return
+    if (!skipAncestorCheck && shouldSkipElementAttributes(element)) return
 
+    let elementAttributes = originalAttributesByElement.get(element)
     for (const attribute of CONVERTIBLE_ATTRIBUTES) {
         const currentValue = element.getAttribute(attribute)
         if (!currentValue || !hasChineseText(currentValue)) continue
 
-        const elementAttributes = originalAttributesByElement.get(element)
-        const previousOriginal = elementAttributes?.get(attribute)
-        if (previousOriginal !== undefined && currentValue === converter(previousOriginal)) continue
+        const record = elementAttributes?.get(attribute)
+        if (record && currentValue === record.converted) continue
 
         const originalValue = currentValue
         const convertedValue = converter(originalValue)
-        if (convertedValue === originalValue) continue
-
-        let nextElementAttributes = elementAttributes
-        if (!nextElementAttributes) {
-            nextElementAttributes = new Map()
-            originalAttributesByElement.set(element, nextElementAttributes)
-            convertedAttributeElements.add(element)
+        if (convertedValue === originalValue) {
+            if (record) elementAttributes.delete(attribute)
+            continue
         }
-        nextElementAttributes.set(attribute, originalValue)
+
+        if (!elementAttributes) {
+            elementAttributes = new Map()
+            originalAttributesByElement.set(element, elementAttributes)
+        }
+        elementAttributes.set(attribute, { original: originalValue, converted: convertedValue })
 
         applyingConversion = true
         try {
@@ -162,47 +142,80 @@ function convertElementAttributes(element) {
 function convertTree(root) {
     if (!root) return
 
-    if (root.nodeType === Node.TEXT_NODE) {
+    if (root.nodeType === 3) {
         convertTextNode(root)
         return
     }
 
-    if (root.nodeType !== Node.ELEMENT_NODE && root.nodeType !== Node.DOCUMENT_NODE) return
+    if (root.nodeType !== 1 && root.nodeType !== 9) return
 
-    if (root.nodeType === Node.ELEMENT_NODE) convertElementAttributes(root)
-
-    const elementWalker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
-    while (elementWalker.nextNode()) {
-        convertElementAttributes(elementWalker.currentNode)
+    if (root.nodeType === 1) {
+        if (shouldSkipElementAttributes(root)) return
+        convertElementAttributes(root, true)
     }
 
-    const textWalker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
-    while (textWalker.nextNode()) {
-        convertTextNode(textWalker.currentNode)
+    if (typeof document === 'undefined' || typeof document.createTreeWalker !== 'function') return
+
+    const showMask = (typeof NodeFilter !== 'undefined' ? (NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT) : 5)
+    const filterAccept = typeof NodeFilter !== 'undefined' ? NodeFilter.FILTER_ACCEPT : 1
+    const filterReject = typeof NodeFilter !== 'undefined' ? NodeFilter.FILTER_REJECT : 2
+
+    const walker = document.createTreeWalker(root, showMask, {
+        acceptNode(node) {
+            if (node.nodeType === 1 && node.matches?.(COMMON_SKIP_SELECTOR)) {
+                return filterReject
+            }
+            return filterAccept
+        },
+    })
+
+    while (walker.nextNode()) {
+        const current = walker.currentNode
+        if (current.nodeType === 1) {
+            convertElementAttributes(current, true)
+        } else if (current.nodeType === 3) {
+            convertTextNode(current)
+        }
     }
 }
 
-function restoreConvertedContent() {
+function restoreElementAttributes(element) {
+    const attributes = originalAttributesByElement.get(element)
+    if (!attributes) return
+    for (const [attribute, record] of attributes.entries()) {
+        if (element.getAttribute(attribute) === record.converted) {
+            element.setAttribute(attribute, record.original)
+        }
+    }
+    originalAttributesByElement.delete(element)
+}
+
+function restoreTextNode(node) {
+    const record = originalTextByNode.get(node)
+    if (!record) return
+    if (node.nodeValue === record.converted) {
+        node.nodeValue = record.original
+    }
+    originalTextByNode.delete(node)
+}
+
+function restoreConvertedContent(root = getRootElement()) {
+    if (!root || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function') return
+
+    const showMask = (typeof NodeFilter !== 'undefined' ? (NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT) : 5)
     applyingConversion = true
     try {
-        for (const node of convertedTextNodes) {
-            const originalText = originalTextByNode.get(node)
-            if (originalText !== undefined && node.nodeType === Node.TEXT_NODE) {
-                node.nodeValue = originalText
-            }
-        }
+        if (root.nodeType === 1) restoreElementAttributes(root)
+        else if (root.nodeType === 3) restoreTextNode(root)
 
-        for (const element of convertedAttributeElements) {
-            const attributes = originalAttributesByElement.get(element)
-            if (!attributes || element.nodeType !== Node.ELEMENT_NODE) continue
-            for (const [attribute, originalValue] of attributes.entries()) {
-                element.setAttribute(attribute, originalValue)
-            }
+        const walker = document.createTreeWalker(root, showMask)
+        while (walker.nextNode()) {
+            const current = walker.currentNode
+            if (current.nodeType === 1) restoreElementAttributes(current)
+            else if (current.nodeType === 3) restoreTextNode(current)
         }
     } finally {
         applyingConversion = false
-        convertedTextNodes.clear()
-        convertedAttributeElements.clear()
     }
 }
 

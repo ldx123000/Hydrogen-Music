@@ -4,6 +4,8 @@ import Lyric from '../components/Lyric.vue';
 import ProgramIntro from '../components/ProgramIntro.vue';
 import { ref, watch, nextTick, computed, defineAsyncComponent } from 'vue';
 import { usePlayerStore } from '../store/playerStore';
+import { useDjStore } from '../store/djStore';
+import { useUserStore } from '../store/userStore';
 import { getMusicComments } from '../api/song';
 import { getDjProgramComments } from '../api/dj';
 import { readCommentCountCache, writeCommentCountCache } from '../utils/commentCountCache';
@@ -11,6 +13,7 @@ import { buildCoverBackdropCandidates } from '../utils/coverBackdrop';
 import { getIndexedSongOrFirst } from '../utils/songList';
 import { useStableImageSource } from '../composables/useStableImageSource';
 const playerStore = usePlayerStore();
+const userStore = useUserStore();
 const Comments = defineAsyncComponent(() => import('../components/Comments.vue'));
 const MusicVideo = defineAsyncComponent(() => import('../components/MusicVideo.vue'));
 const PlayerVideo = defineAsyncComponent(() => import('../components/PlayerVideo.vue'));
@@ -33,7 +36,7 @@ watch(rightPanelMode, (newMode, oldMode) => {
 });
 
 // 当播放电台节目时，右侧显示电台简介而非歌词
-const isDj = computed(() => playerStore.listInfo && playerStore.listInfo.type === 'dj');
+const djStore = useDjStore();
 
 const coverBgCandidateIndex = ref(0);
 
@@ -76,8 +79,8 @@ const commentTarget = computed(() => {
     const track = currentTrack.value;
     if (!track || track.type === 'local' || track.source === 'siren') return null;
 
-    if (isDj.value) {
-        const programId = track && (track.programId || track.programID || track.programid);
+    if (djStore.isDjMode) {
+        const programId = djStore.programId;
         if (!programId) return null;
         return {
             key: `dj:${programId}`,
@@ -113,11 +116,12 @@ const fetchCommentCount = async target => {
     }
 
     const cachedCount = readCommentCountCache(target.key);
-    const hasCachedCount = cachedCount !== null;
     if (cachedCount !== null) {
         commentCount.value = cachedCount;
+        return;
     }
 
+    commentCount.value = 0;
     try {
         let response = null;
         if (target.type === 'dj') {
@@ -128,21 +132,12 @@ const fetchCommentCount = async target => {
 
         if (serial !== commentCountRequestSerial.value) return;
 
-        if (response && response.code === 200) {
-            const total = Number(response.total);
-            commentCount.value = Number.isFinite(total) && total > 0 ? Math.floor(total) : 0;
-            writeCommentCountCache(target.key, commentCount.value);
-        } else {
-            if (!hasCachedCount) {
-                commentCount.value = 0;
-                writeCommentCountCache(target.key, 0);
-            }
+        if (response?.code === 200 && response.total != null && Number.isFinite(Number(response.total))) {
+            handleCommentTotalChange({ targetKey: target.key, total: response.total });
         }
     } catch (_) {
         if (serial !== commentCountRequestSerial.value) return;
-        if (!hasCachedCount) {
-            commentCount.value = 0;
-        }
+        commentCount.value = 0;
     }
 };
 
@@ -150,36 +145,26 @@ const handleCommentTotalChange = payload => {
     const currentTarget = commentTarget.value;
     if (!currentTarget || !payload || payload.targetKey !== currentTarget.key) return;
 
+    // 评论列表可能比单独的计数请求更早返回。
+    commentCountRequestSerial.value++;
     const total = Number(payload.total);
     commentCount.value = Number.isFinite(total) && total > 0 ? Math.floor(total) : 0;
     writeCommentCountCache(currentTarget.key, commentCount.value);
 };
 
 watch(
-    () => (commentTarget.value ? commentTarget.value.key : ''),
-    () => {
+    [() => (commentTarget.value ? commentTarget.value.key : ''), () => !playerStore.widgetState],
+    ([, playerVisible]) => {
+        if (!playerVisible) return;
         fetchCommentCount(commentTarget.value);
     },
     { immediate: true }
 );
 
-const commentPanelKey = computed(() => {
-    const track = currentTrack.value;
-    const idx = typeof playerStore.currentIndex === 'number' ? playerStore.currentIndex : 0;
-    if (isDj.value) {
-        const pid = track && (track.programId || track.programID || track.programid);
-        return `comments-dj-${pid || 'none'}-${idx}`;
-    }
-    const sid = (track && (track.id || track.songId || track.musicId)) || playerStore.songId || 'none';
-    return `comments-song-${sid}-${idx}`;
-});
+const commentPanelKey = computed(() => `${commentTarget.value?.key}:${playerStore.currentIndex}:${userStore.user?.userId ?? 'guest'}`);
 
-watch(currentTrack, (song) => {
-    try {
-        if (song && (song.type === 'local' || song.source === 'siren') && rightPanelMode.value === 1) {
-            rightPanelMode.value = 0;
-        }
-    } catch (_) {}
+watch(commentTarget, target => {
+    if (!target && rightPanelMode.value === 1) rightPanelMode.value = 0;
 });
 </script>
 
@@ -217,9 +202,9 @@ watch(currentTrack, (song) => {
         <div class="right-panel" :class="{ 'panel-hide': playerStore.videoIsPlaying && !playerStore.playerShow }">
             <!-- 内容区域 -->
             <Transition name="panel-switch" mode="out-in">
-                <ProgramIntro v-if="rightPanelMode === 0 && isDj" key="program-intro" />
+                <ProgramIntro v-if="rightPanelMode === 0 && djStore.isDjMode" key="program-intro" />
                 <Lyric class="lyric-container" v-else-if="rightPanelMode === 0" :key="`lyric-${lyricKey}`"></Lyric>
-                <Comments class="comments-container" v-else-if="rightPanelMode === 1" :key="commentPanelKey" @total-change="handleCommentTotalChange"></Comments>
+                <Comments class="comments-container" v-else-if="rightPanelMode === 1 && commentTarget" :key="commentPanelKey" :target="commentTarget" @total-change="handleCommentTotalChange"></Comments>
             </Transition>
         </div>
 

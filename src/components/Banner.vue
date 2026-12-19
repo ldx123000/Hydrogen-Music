@@ -1,5 +1,5 @@
 <script setup>
-  import {  ref, onActivated } from 'vue'
+  import { ref, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
   import { onBeforeRouteLeave } from 'vue-router';
   import { getBanner } from '../api/other';
   import { prefetchBreakingNewsDetails } from '../utils/breakingNewsDetail'
@@ -9,6 +9,7 @@
   const timer2 = ref(null)
   const timer3 = ref(null)
   const timer4 = ref(null)
+  const resetTimer = ref(null)
   const leftVal = ref(0)
   const imgWidth = ref(35)
   const currentIndex = ref(0)
@@ -16,6 +17,7 @@
   const bannerTimer1 = ref(false)
   const bannerTimer2 = ref(false)
   const bannerList = ref([{}])
+  let isActive = false
   //获取轮播图，0为pc端轮播图,此处选择的是ipad端
   async function loadData(type) {
       if (bannerSessionCache.has(type)) {
@@ -23,96 +25,134 @@
           prefetchBreakingNewsDetails(bannerList.value, { immediateFirst: true })
           return
       }
-      const bannerData = await getBanner(type)
-      const banners = Array.isArray(bannerData?.banners) ? bannerData.banners : [{}]
-      bannerSessionCache.set(type, banners)
-      bannerList.value = banners
-      prefetchBreakingNewsDetails(banners, { immediateFirst: true })
+      try {
+          const bannerData = await getBanner(type)
+          const banners = Array.isArray(bannerData?.banners) && bannerData.banners.length > 0 ? bannerData.banners : [{}]
+          if (Array.isArray(bannerData?.banners) && bannerData.banners.length > 0) {
+              bannerSessionCache.set(type, banners)
+          }
+          bannerList.value = banners
+          prefetchBreakingNewsDetails(banners, { immediateFirst: true })
+      } catch (err) {
+          console.warn('获取轮播图失败:', err)
+      }
+  }
+
+  function clearBannerTimers() {
+      clearTimeout(timer2.value)
+      clearTimeout(timer3.value)
+      clearTimeout(timer4.value)
+      clearTimeout(resetTimer.value)
+      timer2.value = null
+      timer3.value = null
+      timer4.value = null
+      resetTimer.value = null
+  }
+
+  function stopBanner() {
+      clearInterval(timer1.value)
+      timer1.value = null
+      clearBannerTimers()
+      bannerTimer1.value = false
+      bannerTimer2.value = false
   }
 
   onActivated(async () => {
+      isActive = true
       await loadData(3)
+      if (!isActive) return
       bannerStart()
   })
 
-    function clearBannerTimers() {
-        clearTimeout(timer2.value)
-        clearTimeout(timer3.value)
-        clearTimeout(timer4.value)
-        timer2.value = null
-        timer3.value = null
-        timer4.value = null
-    }
+  onDeactivated(() => {
+      isActive = false
+      stopBanner()
+  })
 
-    onBeforeRouteLeave(() => {
-        clearInterval(timer1.value)
-        timer1.value = null
-        clearBannerTimers()
-        bannerTimer1.value = false
-        bannerTimer2.value = false
-    })
+  onBeforeUnmount(() => {
+      isActive = false
+      stopBanner()
+  })
 
-    //banner开始轮播
-    function bannerStart() {
-        clearInterval(timer1.value)
-        timer1.value = setInterval(() => {
-            nextImg()
-        }, 3000);
-    }
+  onBeforeRouteLeave(() => {
+      isActive = false
+      stopBanner()
+  })
 
-    //banner鼠标移入停止计时
-    function bannerMouse(mouseEvent) {
-        mouseEvent == true ? clearInterval(timer1.value) : bannerStart()
-    }
+  //banner开始轮播
+  function bannerStart() {
+      clearInterval(timer1.value)
+      timer1.value = null
+      if (!isActive || bannerList.value.length <= 1) return
+      timer1.value = setInterval(() => {
+          nextImg()
+      }, 3000);
+  }
 
-    //banner下一张
-    function nextImg() {
-        if(leftVal.value == (bannerList.value.length-1) * imgWidth.value) {
-            transitionTime.value = 0.8
-            leftVal.value += imgWidth.value
-            currentIndex.value = 0
-            setTimeout(()=>{
-                transitionTime.value = 0
-                leftVal.value = 0
-           },transitionTime.value * 1000)
-        } else {
-            transitionTime.value = 0.8
-            leftVal.value += imgWidth.value
-            currentIndex.value++
-        }
-        bannerTimerFun()
-    }
+  //banner鼠标移入停止计时
+  function bannerMouse(mouseEvent) {
+      if (mouseEvent == true) {
+          clearInterval(timer1.value)
+          timer1.value = null
+      } else if (isActive) {
+          bannerStart()
+      }
+  }
 
-    //banner下方选择条
-    function imgSlect(index) {
-        bannerTimerFun()
-        bannerStart()
-        transitionTime.value = 0.8
-        leftVal.value = index * imgWidth.value
-        currentIndex.value = index
-    }
+  //banner下一张
+  function nextImg() {
+      if (bannerList.value.length <= 1) return
+      clearTimeout(resetTimer.value)
+      resetTimer.value = null
+      if(leftVal.value == (bannerList.value.length-1) * imgWidth.value) {
+          transitionTime.value = 0.8
+          leftVal.value += imgWidth.value
+          currentIndex.value = 0
+          resetTimer.value = setTimeout(()=>{
+              resetTimer.value = null
+              transitionTime.value = 0
+              leftVal.value = 0
+          },transitionTime.value * 1000)
+      } else {
+          transitionTime.value = 0.8
+          leftVal.value += imgWidth.value
+          currentIndex.value++
+      }
+      bannerTimerFun()
+  }
 
-    function nextBanner() {
-        bannerStart()
-        nextImg()
-    }
+  //banner下方选择条
+  function imgSlect(index) {
+      clearTimeout(resetTimer.value)
+      resetTimer.value = null
+      bannerTimerFun()
+      bannerStart()
+      transitionTime.value = 0.8
+      leftVal.value = index * imgWidth.value
+      currentIndex.value = index
+  }
 
-    //banner右上角计时器
-    function bannerTimerFun() {
-        clearBannerTimers()
-        bannerTimer1.value = false
-        bannerTimer2.value = false
-        timer2.value = setTimeout(() => {
-            bannerTimer1.value = true
-            bannerTimer2.value = true
-        }, 1);
-        timer4.value = setTimeout(() => {
-            bannerTimer1.value = false
-        }, 900);
-        timer3.value = setTimeout(() => {
-            bannerTimer2.value = false
-        }, 2900);
-    }
+  function nextBanner() {
+      bannerStart()
+      nextImg()
+  }
+
+  //banner右上角计时器
+  function bannerTimerFun() {
+      clearBannerTimers()
+      bannerTimer1.value = false
+      bannerTimer2.value = false
+      timer2.value = setTimeout(() => {
+          bannerTimer1.value = true
+          bannerTimer2.value = true
+      }, 1);
+      timer4.value = setTimeout(() => {
+          bannerTimer1.value = false
+      }, 900);
+      timer3.value = setTimeout(() => {
+          bannerTimer2.value = false
+      }, 2900);
+  }
 
     //点击banner
     function bannerItem(item, index) {

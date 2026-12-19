@@ -16,14 +16,23 @@ export function buildLocalLibraryIndex(type, metadata) {
     const artists = new Map()
     const albums = new Map()
 
-    function group(map, name, id, kind, song) {
-        if (!map.has(name)) map.set(name, { id, type: kind, name, songs: [] })
-        map.get(name).songs.push(song)
+    function group(map, name, kind, song) {
+        let entry = map.get(name)
+        if (!entry) {
+            // 分组按名称建立，增删首曲不应改变正在查看的分类。
+            entry = { id: kind + ':' + name, type: kind, name, songs: [] }
+            map.set(name, entry)
+        }
+        // 同一首歌可能多次列出相同的歌手。
+        if (entry.songs.at(-1) !== song) entry.songs.push(song)
     }
 
     function visit(folder) {
         const songs = []
-        for (const child of folder.children) {
+        if (!folder || typeof folder !== 'object') return songs
+        const children = Array.isArray(folder.children) ? folder.children : []
+        for (const child of children) {
+            if (!child || typeof child !== 'object') continue
             // Android 的歌曲节点也有空 children，只有目录需要递归。
             if (child.type === 'folder' || child.children?.length) {
                 for (const song of visit(child)) songs.push(song)
@@ -33,11 +42,10 @@ export function buildLocalLibraryIndex(type, metadata) {
             songSearchById[child.id] = buildLocalSongSearchText(child)
             if (type === 'downloaded') continue
 
-            // 同一份曲库缓存重建索引时，使用分组内第一首歌的 ID 保持路由稳定。
-            artistNames(child.common.artists).forEach((name, index) => {
-                group(artists, name, child.id + '-' + index, 'artist', child)
-            })
-            group(albums, String(child.common.album || '').trim() || '其他', child.id, 'album', child)
+            for (const name of artistNames(child.common?.artists)) {
+                group(artists, name, 'artist', child)
+            }
+            group(albums, String(child.common?.album || '').trim() || '其他', 'album', child)
         }
         const entry = { name: folder.name, dirPath: folder.dirPath, songs }
         if (folder.dirPath) foldersByName[folder.dirPath] = entry
@@ -45,7 +53,8 @@ export function buildLocalLibraryIndex(type, metadata) {
         return songs
     }
 
-    for (const root of Array.isArray(metadata) ? metadata : [metadata]) visit(root)
+    const roots = Array.isArray(metadata) ? metadata : (metadata ? [metadata] : [])
+    for (const root of roots) visit(root)
     const lookupIndex = { foldersByName, songSearchById }
     if (type === 'downloaded') return { lookupIndex }
 

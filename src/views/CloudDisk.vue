@@ -1,5 +1,5 @@
 <script setup>
-  import { ref, onActivated, onMounted, onUnmounted, computed, watch } from 'vue'
+  import { ref, onActivated, onMounted, onBeforeUnmount, computed, watch } from 'vue'
   import { formatTime } from '../utils/time';
   import VueSlider from 'vue-slider-component'
   import { noticeOpen } from '../utils/dialog'
@@ -7,7 +7,7 @@
   import { syncCloudDiskSongsFromItems } from '../utils/player/lazy'
   import CloudFileList from '../components/CloudFileList.vue'
   import { useUserStore } from '../store/userStore'
-  import { useCloudStore } from '../store/cloudStore';
+  import { useCloudStore, getCloudFileId } from '../store/cloudStore';
   import { storeToRefs } from 'pinia';
   const userStore = useUserStore()
   const cloudStore = useCloudStore()
@@ -49,6 +49,7 @@
   const archiveExts = new Set(['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'iso'])
   const documentExts = new Set(['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md', 'rtf', 'csv', 'epub'])
   const postUploadRefreshDelays = [1000, 2500, 5000]
+  const cloudActivationMaxAge = 15_000
 
   const isUploading = ref(false)
   const isDragOver = ref(false)
@@ -58,14 +59,33 @@
   const uploadCloudDiskFile = ref()
   const typeSelect = ref(CLOUD_CATEGORY_ALL)
   let changeHandler = null
+  let uploadInputEl = null
+  let uploadController = null
+  const MAX_UPLOAD_CACHE_ENTRIES = 60
   const uploadedCoverBySongId = new Map()
   const uploadedCoverByName = new Map()
   const uploadedMetadataBySongId = new Map()
   const uploadedMetadataByName = new Map()
 
+  function rememberValue(cache, key, value) {
+    if (!key) return
+    cache.delete(key)
+    cache.set(key, value)
+  }
+
+  const uploadedCaches = [uploadedCoverBySongId, uploadedCoverByName, uploadedMetadataBySongId, uploadedMetadataByName]
+
+  function cancelUpload() {
+    uploadController?.abort()
+    uploadController = null
+    isUploading.value = false
+  }
+
   const cloudSongItems = computed(() => Array.isArray(cloudSongs.value) ? cloudSongs.value : [])
   const selectedCategoryName = computed(() => CLOUD_CATEGORY_LABELS[typeSelect.value] || CLOUD_CATEGORY_LABELS[CLOUD_CATEGORY_ALL])
-  const visibleCloudSongs = computed(() => cloudSongItems.value.filter(item => matchesCategory(item, typeSelect.value)))
+  const visibleCloudSongs = computed(() => typeSelect.value === CLOUD_CATEGORY_ALL
+    ? cloudSongItems.value
+    : cloudSongItems.value.filter(item => matchesCategory(item, typeSelect.value)))
   const lastAddedTime = computed(() => {
     let latestTime = null
 
@@ -84,13 +104,13 @@
       if (!input) return
       const files = Array.from(input.files || [])
       if (!files.length) return
-      const uploadedFiles = await uploadFilesSequentially(files)
       // 清理 input 的值，释放文件引用并允许选择相同文件再次上传
       try { input.value = '' } catch (_) {}
-      await refreshCloudDataAfterUpload(uploadedFiles)
+      await uploadFilesSequentially(files)
     }
     if (uploadCloudDiskFile.value) {
-      uploadCloudDiskFile.value.addEventListener('change', changeHandler)
+      uploadInputEl = uploadCloudDiskFile.value
+      uploadInputEl.addEventListener('change', changeHandler)
     }
   })
 
@@ -98,16 +118,22 @@
     void refreshCloudData({ silent: true })
   })
 
-  onUnmounted(() => {
-    if (uploadCloudDiskFile.value && changeHandler) {
-      try { uploadCloudDiskFile.value.removeEventListener('change', changeHandler) } catch (_) {}
+  onBeforeUnmount(() => {
+    cancelUpload()
+    const targetInput = uploadInputEl || uploadCloudDiskFile.value
+    if (targetInput && changeHandler) {
+      try { targetInput.removeEventListener('change', changeHandler) } catch (_) {}
     }
+    uploadInputEl = null
+    changeHandler = null
   })
 
   watch(
     () => userStore.user?.userId ?? null,
     (nextUserId, previousUserId) => {
       if (nextUserId === previousUserId) return
+      cancelUpload()
+      uploadedCaches.forEach(cache => cache.clear())
       cloudStore.resetAccountState()
       if (nextUserId) {
         void refreshCloudData({ force: true })
@@ -157,7 +183,8 @@
       return false
     }
 
-    const loaded = await cloudStore.refreshCloudData(currentUserId, { force })
+    if (force && !isUploading.value) cancelUpload()
+    const loaded = await cloudStore.refreshCloudData(currentUserId, { force, maxAge: silent ? cloudActivationMaxAge : 0 })
     if (loaded) applyUploadedSongDataToItems(cloudSongItems.value)
     if (!loaded && getCurrentUserId() === currentUserId && !silent) {
       noticeOpen('获取云盘数据失败', 2)
@@ -173,15 +200,30 @@
     }
   }
 
-  async function applyUploadRefreshSnapshot(currentUserId, snapshot) {
+  async function applyUploadRefreshSnapshot(currentUserId, snapshot, files) {
     if (!snapshot || getCurrentUserId() !== currentUserId) return false
 
     const applied = cloudStore.applyCloudDataSnapshot(currentUserId, snapshot)
-    if (applied) await syncPlayerCloudSongsAfterRefresh()
+    if (applied) {
+      // 云盘索引可能晚于上传成功。只补回本次尚未出现在快照中的文件。
+      applyOptimisticUploadedItems(files)
+      await syncPlayerCloudSongsAfterRefresh()
+    }
     return applied
   }
 
-  const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const wait = (ms, signal) => new Promise(resolve => {
+    if (signal.aborted) return resolve(false)
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', cancel)
+      resolve(true)
+    }, ms)
+    function cancel() {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    signal.addEventListener('abort', cancel, { once: true })
+  })
   const stripAudioExt = name => String(name || '').replace(/\.(mp3|aac|wma|wav|ogg|m4a|ape|flac|cue|aiff|aif|alac|dsf)$/i, '')
   const normalizeUploadName = name => stripAudioExt(name)
     .toLowerCase()
@@ -243,10 +285,9 @@
   function rememberUploadedValue(record, value, bySongId, byName) {
     if (!value) return
     const songId = getUploadRecordSongId(record)
-    if (songId) bySongId.set(songId, value)
-
-    const name = getUploadRecordName(record)
-    if (name) byName.set(name, value)
+    // 已获得云盘 ID 的上传不能按名称覆盖另一首同名歌曲。
+    if (songId) rememberValue(bySongId, songId, value)
+    else rememberValue(byName, getUploadRecordName(record), value)
   }
 
   function rememberUploadedSongData(record) {
@@ -255,14 +296,6 @@
       : ''
     rememberUploadedValue(record, coverDataUrl, uploadedCoverBySongId, uploadedCoverByName)
     rememberUploadedValue(record, getUploadRecordMetadata(record), uploadedMetadataBySongId, uploadedMetadataByName)
-  }
-
-  function getCloudItemIds(item) {
-    return [
-      item?.simpleSong?.id,
-      item?.songId,
-      item?.id,
-    ].map(id => id === undefined || id === null || id === '' ? '' : String(id)).filter(Boolean)
   }
 
   function getCloudItemNormalizedNames(item) {
@@ -311,13 +344,7 @@
     if (!Array.isArray(records) || records.length === 0) return false
 
     const currentItems = Array.isArray(cloudStore.cloudSongs) ? cloudStore.cloudSongs.slice() : []
-    const existingIds = new Set(
-      currentItems
-        .map(item => item?.simpleSong?.id ?? item?.songId ?? item?.id)
-        .map(id => id === undefined || id === null || id === '' ? '' : String(id))
-        .filter(Boolean)
-    )
-
+    const existingIds = new Set(currentItems.map(getCloudFileId))
     const optimisticItems = []
     records.forEach(record => {
       const item = buildOptimisticCloudItem(record)
@@ -341,11 +368,10 @@
   }
 
   function getStoredUploadedValueForItem(item, bySongId, byName) {
-    for (const id of getCloudItemIds(item)) {
-      const value = bySongId.get(id)
-      if (value) return value
-    }
+    const value = bySongId.get(getCloudFileId(item))
+    if (value) return value
 
+    if (!byName.size) return ''
     for (const name of getCloudItemNormalizedNames(item)) {
       const value = byName.get(name)
       if (value) return value
@@ -427,7 +453,8 @@
 
   function applyUploadedSongDataToItems(items, records = []) {
     const targetItems = Array.isArray(items) ? items : []
-    if (Array.isArray(records)) records.forEach(rememberUploadedSongData)
+    records.forEach(rememberUploadedSongData)
+    if (uploadedCaches.every(cache => !cache.size)) return false
 
     let changed = false
     targetItems.forEach(item => {
@@ -450,66 +477,63 @@
       changed = true
     })
 
+    // 整批元数据都参与本轮匹配，跨批次保留的缓存才需要限制大小。
+    for (const cache of uploadedCaches) {
+      while (cache.size > MAX_UPLOAD_CACHE_ENTRIES) cache.delete(cache.keys().next().value)
+    }
     if (changed && targetItems === cloudStore.cloudSongs && Array.isArray(cloudStore.cloudSongs)) {
       cloudStore.cloudSongs = cloudStore.cloudSongs.slice()
     }
     return changed
   }
 
-  function findCloudItemForUploadFileInItems(items, record) {
-    const targetItems = Array.isArray(items) ? items : []
-    const targetSongId = getUploadRecordSongId(record)
-    if (targetSongId) {
-      const matchedItem = targetItems.find(item => {
-        return getCloudItemIds(item).includes(targetSongId)
-      })
-      if (matchedItem) return matchedItem
-    }
-
-    const targetName = getUploadRecordName(record)
-    if (!targetName) return null
-
-    return targetItems.find(item => {
-      return getCloudItemNormalizedNames(item).some(name => name === targetName || name.includes(targetName) || targetName.includes(name))
-    }) || null
-  }
-
   function uploadedCloudFilesReadyInItems(items, files) {
-    const targetItems = Array.isArray(items) ? items : []
-    if (!Array.isArray(files) || files.length === 0) return true
-    return files.every(file => {
-      const item = findCloudItemForUploadFileInItems(targetItems, file)
-      return !!(item?.simpleSong?.id && hasCloudItemCover(item) && hasMeaningfulSongTitle(item) && hasMeaningfulArtist(item))
-    })
+    if (!files.length) return true
+    if (!Array.isArray(items) || !items.length) return false
+
+    // 只索引本批上传。通常新歌排在最前，匹配完成即可停止扫描。
+    const pendingIds = new Set()
+    const pendingNames = new Set()
+    for (const file of files) {
+      const id = getUploadRecordSongId(file)
+      if (id) pendingIds.add(id)
+      else pendingNames.add(getUploadRecordName(file))
+    }
+    for (const item of items) {
+      let matched = false
+      if (pendingIds.size && pendingIds.delete(getCloudFileId(item))) matched = true
+      if (pendingNames.size) {
+        for (const name of getCloudItemNormalizedNames(item)) {
+          if (pendingNames.delete(name)) matched = true
+        }
+      }
+      if (!matched) continue
+      if (!item?.simpleSong?.id || !hasCloudItemCover(item) || !hasMeaningfulSongTitle(item) || !hasMeaningfulArtist(item)) return false
+      if (!pendingIds.size && !pendingNames.size) return true
+    }
+    return false
   }
 
-  async function refreshCloudDataAfterUpload(files) {
-    if (!Array.isArray(files) || files.length === 0) return false
-    const currentUserId = getCurrentUserId()
-    if (!currentUserId) return false
-
-    let snapshot = await cloudStore.fetchCloudDataSnapshot(currentUserId)
-    if (snapshot) {
-      applyUploadedSongDataToItems(snapshot.cloudSongs, files)
-      if (uploadedCloudFilesReadyInItems(snapshot.cloudSongs, files)) {
-        return applyUploadRefreshSnapshot(currentUserId, snapshot)
-      }
-    }
-
-    for (const delay of postUploadRefreshDelays) {
-      await wait(delay)
-      const nextSnapshot = await cloudStore.fetchCloudDataSnapshot(currentUserId)
+  async function refreshCloudDataAfterUpload(files, currentUserId, signal) {
+    const active = () => !signal.aborted && !userStore.localOnlyMode && currentUserId === getCurrentUserId()
+    if (!files.length) return false
+    let snapshot = null
+    for (const delay of [0, ...postUploadRefreshDelays]) {
+      if (delay && !await wait(delay, signal)) return false
+      if (!active()) return false
+      const nextSnapshot = await cloudStore.fetchCloudDataSnapshot(currentUserId, signal)
+      if (!active()) return false
       if (!nextSnapshot) continue
       applyUploadedSongDataToItems(nextSnapshot.cloudSongs, files)
       snapshot = nextSnapshot
       if (uploadedCloudFilesReadyInItems(snapshot.cloudSongs, files)) break
     }
 
-    return applyUploadRefreshSnapshot(currentUserId, snapshot)
+    return applyUploadRefreshSnapshot(currentUserId, snapshot, files)
   }
 
   const uploadFile = () => {
-    uploadCloudDiskFile.value.click()
+    uploadCloudDiskFile.value?.click()
   }
   const supportedExt = new Set(['mp3','aac','wma','wav','ogg','m4a','ape','flac','cue'])
   const extractExt = (name) => (name?.split('.').pop() || '').toLowerCase()
@@ -593,16 +617,15 @@
       noticeOpen('未检测到支持的音频文件', 2)
       return
     }
-    const uploadedFiles = await uploadFilesSequentially(files)
-    await refreshCloudDataAfterUpload(uploadedFiles)
+    await uploadFilesSequentially(files)
   }
   const isDropUnsupported = computed(() => dragDetermined.value && !dragHasSupported.value)
   const dropOverlayTitle = computed(() => isDropUnsupported.value ? 'UNSUPPORTED' : 'DROP TO UPLOAD')
   const dropOverlaySub = computed(() => isDropUnsupported.value ? '不支持的文件类型' : '释放文件开始上传')
-  async function uploadSingle(file) {
+  async function uploadSingle(file, signal) {
     const formData = new FormData()
     formData.append('songFile', file)
-    const res = await uploadCloudSong(formData)
+    const res = await uploadCloudSong(formData, signal)
     if (res && res.code === 200) return res
     // axios拦截器会在错误时返回对象而非抛出异常，这里统一当做失败处理
     throw new Error(res?.msg || res?.message || '上传失败')
@@ -639,34 +662,43 @@
   }
 
   async function uploadFilesSequentially(files) {
+    const currentUserId = getCurrentUserId()
+    if (isUploading.value) return
+    if (!currentUserId) return noticeOpen('请先登录网易云账号', 2)
+    cancelUpload()
+    uploadController = new AbortController()
+    const { signal } = uploadController
+    const active = () => !signal.aborted && getCurrentUserId() === currentUserId
     isUploading.value = true
     const uploadedFiles = []
     try {
       const maxRetries = 3
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i]
+      for (const file of files) {
         let attempt = 0
         while (attempt < maxRetries) {
           try {
-            const uploadResult = await uploadSingle(file)
+            if (!active()) return
+            const uploadResult = await uploadSingle(file, signal)
+            if (!active()) return
             const uploadRecord = {
               file,
               uploadResult,
               songId: getUploadRecordSongId({ uploadResult }),
               coverDataUrl: await getUploadedFileCover(file),
             }
-            rememberUploadedSongData(uploadRecord)
+            if (!active()) return
             uploadedFiles.push(uploadRecord)
             noticeOpen(`${file.name} 上传成功`, 2)
             break
-          } catch (err) {
+          } catch {
+            if (!active()) return
             attempt += 1
             if (attempt >= maxRetries) {
               noticeOpen(`上传失败：${file.name}`, 3)
             } else {
               noticeOpen(`${file.name} 失败 ${attempt} 次，重试中...`, 3)
               // 线性退避，避免请求风暴
-              await new Promise(r => setTimeout(r, 800 * attempt))
+              if (!await wait(800 * attempt, signal)) return
             }
           }
         }
@@ -674,9 +706,9 @@
       applyOptimisticUploadedItems(uploadedFiles)
       noticeOpen('上传完毕', 2)
     } finally {
-      isUploading.value = false
+      if (!signal.aborted) isUploading.value = false
     }
-    return uploadedFiles
+    await refreshCloudDataAfterUpload(uploadedFiles, currentUserId, signal)
   }
   const addTime = time => formatTime(time, "YYYY-MM-DD HH:mm:ss")
 </script>

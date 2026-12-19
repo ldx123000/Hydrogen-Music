@@ -1,4 +1,4 @@
-import { computed, effectScope, onScopeDispose, watch } from 'vue';
+import { computed, effectScope, markRaw, onScopeDispose, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import pinia from '../store/pinia';
 import { usePlayerStore } from '../store/playerStore';
@@ -33,10 +33,10 @@ function getCurrentSong() {
 
 function getCurrentSongDurationSec() {
     const currentSong = getCurrentSong();
-    const songDurationSec = Math.trunc(Number(currentSong?.dt || 0) / 1000);
+    const songDurationSec = Number(currentSong?.dt || 0) / 1000;
     if (songDurationSec > 0) return songDurationSec;
 
-    return Math.max(0, Math.floor(Number(time.value) || 0));
+    return Math.max(0, Number(time.value) || 0);
 }
 
 function stopLyricIndexSync() {
@@ -73,11 +73,11 @@ function clearTimeline() {
 
 function rebuildLyricsTimeline() {
     if (!lyric.value) return clearTimeline();
-    playerStore.lyricsObjArr = applyLyricLineOffsets(
+    playerStore.lyricsObjArr = markRaw(applyLyricLineOffsets(
         sourceTimeline.value,
         lyricLineOffsets.value,
         getLyricOffsetSongKey(getCurrentSong())
-    );
+    ));
     syncLyricIndexForSeek(getSafeCurrentSeek());
 }
 
@@ -121,7 +121,13 @@ export function initLyricRuntime() {
     runtime = effectScope();
     runtime.run(() => {
         watch(songId, clearTimeline, { immediate: true });
-        watch([lyric, lyricLineOffsets], rebuildLyricsTimeline, { immediate: true });
+        // 同一轮切歌可能清空后又命中原歌词对象，仍需重建已清空的时间轴。
+        watch(() => [lyric.value, lyricLineOffsets.value], rebuildLyricsTimeline, { immediate: true });
+        watch(getCurrentSongDurationSec, () => {
+            // 纯音乐和纯文本的结束行依赖时长，歌词可能先于音频加载完成。
+            const first = lyricsObjArr.value?.[0];
+            if (first?.untimed || first?.lyric === '纯音乐，请欣赏') rebuildLyricsTimeline();
+        });
         watch(playing, isPlaying => {
             if (isPlaying) return startLyricIndexSync();
             clearLyricSeekSettleTimer();

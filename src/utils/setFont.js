@@ -1,7 +1,6 @@
 import { applyTraditionalTextByFont } from './traditionalText'
 
 const CUSTOM_FONT_STYLE_ID = '__CUSTOM_FONT__'
-const LEGACY_CUSTOM_FONT_STYLE_ID = '__HYDROGEN_CUSTOM_FONT__'
 const FONT_WEIGHT_SUFFIXES = ['Regular', 'Bold', 'Medium', 'Semibold']
 
 export const CUSTOM_FONT_FACE_NAME = 'SourceHanSansCN-Bold'
@@ -40,7 +39,6 @@ function insertCustomFontStyle(customFont) {
 
     const fontName = typeof customFont === 'string' ? customFont.trim() : ''
     const existingStyle = document.getElementById(CUSTOM_FONT_STYLE_ID)
-    document.getElementById(LEGACY_CUSTOM_FONT_STYLE_ID)?.remove()
 
     if (!fontName) {
         existingStyle?.remove()

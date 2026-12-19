@@ -1,5 +1,6 @@
+const { parseFile, updateFile } = require('music-metadata')
+
 async function writeMp3DownloadTags(audioPath, patch) {
-  const { parseFile, updateFile } = await import('music-metadata')
   const { common, format } = await parseFile(audioPath)
   if (patch.picture) {
     const otherPictures = (common.picture || []).filter(picture => picture.type !== 'Cover (front)')

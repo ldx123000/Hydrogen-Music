@@ -71,12 +71,19 @@ class WebAudioBufferPlayer {
     volume(value) {
         if (typeof value !== 'number' || Number.isNaN(value)) return this._gain.gain.value
         const safeValue = clampVolume(value)
-        this._gain.gain.setValueAtTime(safeValue, this._context.currentTime)
+        // 手动调音量后，旧的淡入曲线不能再把增益拉回去。
+        const now = this._context.currentTime
+        if (this._fadeTimer) this._gain.gain.cancelScheduledValues(now)
+        this._gain.gain.setValueAtTime(safeValue, now)
         return safeValue
     }
 
     loop(value) {
         if (typeof value === 'boolean') {
+            // 退出单曲循环时，播放位置以本轮起点为准。
+            if (this._loop && !value && this._playing) {
+                this._startedAt = this._context.currentTime - this._getCurrentOffset()
+            }
             this._loop = value
             if (this._source) this._source.loop = value
         }
@@ -106,6 +113,7 @@ class WebAudioBufferPlayer {
         }
         if (this._playing) return
         this._startSourceAt(this._context.currentTime, this._offset)
+        this._emit('play')
     }
 
     pause() {
@@ -221,7 +229,6 @@ class WebAudioBufferPlayer {
         this._startedAt = when - this._offset
         this._playing = true
         source.start(Math.max(when, this._context.currentTime), this._offset)
-        this._emit('play')
     }
 
     _stopSource() {

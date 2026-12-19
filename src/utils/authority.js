@@ -1,7 +1,10 @@
 import Cookies from "js-cookie";
 
-const AUTH_COOKIE_KEYS = ['MUSIC_U', 'MUSIC_A_T', 'MUSIC_R_T', '__csrf']
+export const AUTH_COOKIE_KEYS = Object.freeze(['MUSIC_U', 'MUSIC_A_T', 'MUSIC_R_T', '__csrf'])
 const AUTH_COOKIE_STORAGE_PREFIX = 'cookie:'
+const AUTH_COOKIE_PATTERNS = Object.freeze(
+  AUTH_COOKIE_KEYS.map(key => [key, new RegExp(`(?:^|[;\\s,])${key}=([^;\\s,]+)`)])
+)
 
 function getSessionStore() {
   try {
@@ -63,13 +66,12 @@ function extractAuthCookieValues(rawCookie) {
   const cookieText = String(rawCookie || '')
   const cookieMap = {}
 
-  AUTH_COOKIE_KEYS.forEach((key) => {
-    const matcher = new RegExp(`(?:^|[;\\s,])${key}=([^;\\s,]+)`)
+  for (const [key, matcher] of AUTH_COOKIE_PATTERNS) {
     const match = cookieText.match(matcher)
     if (match && match[1]) {
       cookieMap[key] = match[1]
     }
-  })
+  }
 
   return cookieMap
 }
@@ -114,9 +116,18 @@ export function getCookie(key) {
   return Cookies.get(key)
 }
 
+export function buildAuthCookieString() {
+  const parts = []
+  for (const key of AUTH_COOKIE_KEYS) {
+    const value = getCookie(key)
+    if (value) parts.push(`${key}=${value}`)
+  }
+  return parts.join('; ')
+}
+
 //判断是否登录
 export function isLogin() {
-  return (getCookie('MUSIC_U') != undefined)
+  return Boolean(getCookie('MUSIC_U'))
 }
 
 // 清理登录相关Cookie与本地存储（不影响其他设置）

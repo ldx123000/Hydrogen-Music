@@ -1,6 +1,5 @@
-import { timeTag, timeTagSingle, timeTagMs, metadataLine } from '../shared/lrc.mjs';
+import { getLyricTracks, lyricLineBreak, timeTag, timeTagSingle, timeTagMs, metadataLine } from '../shared/lrc.mjs';
 
-const regNewLine = /\r?\n/;
 const lyricCreditLine = /^(?:作词|作曲|编曲|词|曲|制作人|监制|混音|母带|录音|和声|人声编辑|吉他|贝斯|鼓|弦乐|program(?:ming)?|producer|arranger|composer|lyricist|lyrics?|written by|music|vocal|mix(?:ed)?(?: by)?|master(?:ed)?(?: by)?)\s*[:：]/i;
 
 function isCreditLyricLine(text) {
@@ -42,7 +41,7 @@ function normalizePreludeCredits(rows) {
 function textLines(text, beforeFirstTag = false) {
     const lines = [];
     if (typeof text !== 'string') return lines;
-    for (const raw of text.split(regNewLine)) {
+    for (const raw of text.split(lyricLineBreak)) {
         if (beforeFirstTag && timeTagSingle.test(raw)) break;
         const line = raw.trim();
         if (line && !metadataLine.test(line)) lines.push(line);
@@ -58,25 +57,18 @@ function withPrelude(text, rows) {
     return prelude.length ? prelude.concat(timed) : timed;
 }
 
-function buildPureMusicRows(songDurationSec, withActive = false) {
-    const tailRow = { lyric: '', time: songDurationSec };
-    if (withActive) {
-        return [
-            { lyric: '纯音乐，请欣赏', tlyric: '', rlyric: '', time: 0, active: true },
-            { lyric: '', tlyric: '', rlyric: '', time: songDurationSec, active: true },
-        ];
-    }
-
-    return [
-        { lyric: '纯音乐，请欣赏', time: 0 },
-        tailRow,
-    ];
+function isPureMusicLine(text) {
+    return /^纯音乐(?:[，,、：:\s]*(?:请欣赏|无歌词))?[。！？!?.]*$/.test(text);
 }
 
-// 保留整秒加小数的运算顺序，避免浮点舍入改变 120 ms 边界上的译文匹配。
-function timelineSeconds(tag) {
-    const ms = timeTagMs(tag);
-    return Math.floor(ms / 1000) + (ms % 1000) / 1000;
+function buildPureMusicRows(songDurationSec, withActive = false) {
+    const row = (lyric, time) => withActive
+        ? { lyric, tlyric: '', rlyric: '', time, active: true }
+        : { lyric, time };
+    const rows = [row('纯音乐，请欣赏', 0)];
+    // 时长尚未加载时，零秒的空行会覆盖提示。
+    if (songDurationSec > 0) rows.push(row('', songDurationSec));
+    return rows;
 }
 
 function buildLocalMultiTrackTimeline(originalLyricText, translatedLyricText, romanizedLyricText, songDurationSec) {
@@ -85,18 +77,18 @@ function buildLocalMultiTrackTimeline(originalLyricText, translatedLyricText, ro
     const feed = (text, directField) => {
         if (!text || typeof text !== 'string') return;
 
-        const lines = text.split(regNewLine);
+        const lines = text.split(lyricLineBreak);
         for (const rawLine of lines) {
             if (!rawLine) continue;
 
             const tags = Array.from(rawLine.matchAll(timeTag));
             if (!tags.length) continue;
 
-            const lyricText = rawLine.slice(rawLine.lastIndexOf(']') + 1).trim();
+            const lyricText = rawLine.replace(timeTag, '').trim();
             if (!lyricText) continue;
 
             for (const tag of tags) {
-                const time = timelineSeconds(tag);
+                const time = timeTagMs(tag) / 1000;
 
                 if (!byTime.has(time)) {
                     byTime.set(time, { time, lyric: '', tlyric: '', rlyric: '', active: true });
@@ -123,7 +115,7 @@ function buildLocalMultiTrackTimeline(originalLyricText, translatedLyricText, ro
     feed(originalLyricText);
 
     const rows = [...byTime.values()];
-    if (rows.some(row => row.lyric.includes('纯音乐') || row.tlyric.includes('纯音乐'))) {
+    if (rows.some(row => isPureMusicLine(row.lyric) || isPureMusicLine(row.tlyric))) {
         return buildPureMusicRows(songDurationSec, true);
     }
     return withPrelude(originalLyricText, rows.sort((a, b) => a.time - b.time));
@@ -131,7 +123,7 @@ function buildLocalMultiTrackTimeline(originalLyricText, translatedLyricText, ro
 
 function parseTimedLyricList(text) {
     if (!text) return [];
-    const lines = text.split(regNewLine);
+    const lines = text.split(lyricLineBreak);
     const parsed = [];
     for (const rawLine of lines) {
         if (!rawLine) continue;
@@ -144,7 +136,7 @@ function parseTimedLyricList(text) {
 
         for (const tag of tags) {
             parsed.push({
-                time: timelineSeconds(tag),
+                time: timeTagMs(tag),
                 text,
             });
         }
@@ -165,7 +157,8 @@ function lastIndexAtOrBefore(rows, target) {
     return Math.max(0, left - 1);
 }
 
-function findNearestLine(lines, targetTime, maxDelta = 0.12) {
+// 在线歌词匹配始终使用整数毫秒，避免恰好 120 ms 的译文被浮点误差排除。
+function findNearestLine(lines, targetTime, maxDelta = 120) {
     if (!lines.length) return null;
     const baseIndex = lastIndexAtOrBefore(lines, targetTime);
     let best = null;
@@ -186,13 +179,13 @@ function buildOnlineTimeline(originalLyricText, translatedLyricText, romanizedLy
     const translatedLines = parseTimedLyricList(translatedLyricText);
     const romanizedLines = parseTimedLyricList(romanizedLyricText);
 
-    if (originalLines.some(item => item.text.includes('纯音乐')) || translatedLines.some(item => item.text.includes('纯音乐'))) {
+    if (originalLines.some(item => isPureMusicLine(item.text)) || translatedLines.some(item => isPureMusicLine(item.text))) {
         return buildPureMusicRows(songDurationSec, false);
     }
 
     const results = [];
     for (const item of originalLines) {
-        const row = { lyric: item.text, tlyric: '', rlyric: '', time: item.time };
+        const row = { lyric: item.text, tlyric: '', rlyric: '', time: item.time / 1000 };
         if (!isCreditLyricLine(item.text)) {
             const translated = findNearestLine(translatedLines, item.time);
             if (translated && translated.text) row.tlyric = translated.text;
@@ -214,7 +207,7 @@ function buildPureTextTimeline(originalLyricText, translatedLyricText, romanized
     const translatedLines = textLines(translatedLyricText);
     const romanizedLines = textLines(romanizedLyricText);
 
-    if (originalLines.some(text => text.includes('纯音乐')) || translatedLines.some(text => text.includes('纯音乐'))) {
+    if (originalLines.some(isPureMusicLine) || translatedLines.some(isPureMusicLine)) {
         return buildPureMusicRows(songDurationSec, false);
     }
 
@@ -246,38 +239,16 @@ function buildPureTextTimeline(originalLyricText, translatedLyricText, romanized
 export function buildLyricsTimeline(lyricPayload, { songDurationSec = 0, isLocal = false } = {}) {
     if (!lyricPayload || typeof lyricPayload !== 'object') return [];
 
-    const originalLyricText = lyricPayload.lrc?.lyric || '';
-    if (!originalLyricText) return [];
+    const { original, translation, romanization } = getLyricTracks(lyricPayload);
+    if (!original) return [];
 
-    const normalizedDuration = Math.max(0, Math.trunc(Number(songDurationSec) || 0));
-    const translatedLyricText = lyricPayload.tlyric?.lyric || '';
-    const romanizedLyricText = lyricPayload.romalrc?.lyric || '';
-    const hasTimeTag = timeTagSingle.test(originalLyricText);
-
-    if (!hasTimeTag) {
-        return buildPureTextTimeline(
-            originalLyricText,
-            translatedLyricText,
-            romanizedLyricText,
-            normalizedDuration
-        );
+    const normalizedDuration = Math.max(0, Number(songDurationSec) || 0);
+    if (!timeTagSingle.test(original)) {
+        return buildPureTextTimeline(original, translation, romanization, normalizedDuration);
     }
 
-    if (isLocal) {
-        return buildLocalMultiTrackTimeline(
-            originalLyricText,
-            translatedLyricText,
-            romanizedLyricText,
-            normalizedDuration
-        );
-    }
-
-    return buildOnlineTimeline(
-        originalLyricText,
-        translatedLyricText,
-        romanizedLyricText,
-        normalizedDuration
-    );
+    const buildTimed = isLocal ? buildLocalMultiTrackTimeline : buildOnlineTimeline;
+    return buildTimed(original, translation, romanization, normalizedDuration);
 }
 
 // 只在更换时间轴时判断一次纯文本模式，播放期间直接二分定位。
@@ -289,6 +260,9 @@ export function createLyricIndexLookup(lyrics) {
     }
     return (seekSeconds, biasSec = 0.2) => {
         const seconds = Number(seekSeconds);
-        return Number.isFinite(seconds) ? lastIndexAtOrBefore(lyrics, seconds + biasSec) : -1;
+        if (!Number.isFinite(seconds)) return -1;
+        const target = seconds + biasSec;
+        // 抵消播放位置与提前量相加时的舍入误差。
+        return lastIndexAtOrBefore(lyrics, target + Math.abs(target) * Number.EPSILON);
     };
 }

@@ -4,8 +4,8 @@
   const props = defineProps(['classifyData'])
 
   const showFiles = (item) => {
-    if(item.type == 'album') router.push('/mymusic/local/album/' + item.id)
-    if(item.type == 'artist') router.push('/mymusic/local/artist/' + item.id)
+    const name = item.type === 'album' ? 'localAlbum' : 'localArtist'
+    router.push({ name, params: { id: item.id } })
   }
 </script>
 

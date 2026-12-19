@@ -2,15 +2,25 @@ import { getSongDetail } from '../api/song'
 import { getAlbumDetail } from '../api/album'
 import { getPlaylistDetail } from '../api/playlist'
 import { getMVDetail } from '../api/mv'
+import { withCoverParam } from './coverBackdrop'
+import { runIdleTask } from './player/idleTask'
 import { mapSongsPlayableStatus } from './songStatus'
 import { shouldBlockRestrictedPlayback } from './restrictedPlaybackAvailability'
 
 const RESOLVABLE_TARGET_TYPES = new Set([1, 10, 1000, 1004])
+const MAX_DETAIL_CACHE_SIZE = 50
+const TARGET_URL_PATTERNS = Object.freeze([
+  { type: 1004, regex: /(?:orpheus:\/\/mv\/|[#/]mv\?id=|\/mv\/)(\d+)/i },
+  { type: 10, regex: /(?:orpheus:\/\/album\/|[#/]album\?id=|\/album\/)(\d+)/i },
+  { type: 1000, regex: /(?:orpheus:\/\/playlist\/|[#/]playlist\?id=|\/playlist\/)(\d+)/i },
+  { type: 1, regex: /(?:orpheus:\/\/song\/|[#/]song\?id=|\/song\/)(\d+)/i },
+])
 const detailCache = new Map()
 const pendingDetailRequests = new Map()
 const queuedPrefetchKeys = new Set()
 const prefetchQueue = []
 let prefetchScheduled = false
+let cacheGeneration = 0
 
 const toValidNumber = value => {
   const n = Number(value)
@@ -28,16 +38,7 @@ const normalizeUrl = value => {
 }
 
 export const withBreakingNewsCoverParam = (url, size = 720) => {
-  const normalizedUrl = normalizeUrl(url)
-  if (!normalizedUrl) return ''
-  if (normalizedUrl.startsWith('data:') || normalizedUrl.startsWith('blob:')) return normalizedUrl
-
-  const nextParam = `param=${size}y${size}`
-  if (/(?:\?|&)param=\d+y\d+/.test(normalizedUrl)) {
-    return normalizedUrl.replace(/([?&])param=\d+y\d+/, `$1${nextParam}`)
-  }
-
-  return `${normalizedUrl}${normalizedUrl.includes('?') ? '&' : '?'}${nextParam}`
+  return withCoverParam(url, size)
 }
 
 const formatCount = value => {
@@ -59,14 +60,7 @@ export const parseBreakingNewsTargetFromUrl = rawUrl => {
   const url = normalizeUrl(rawUrl)
   if (!url) return { type: null, id: null }
 
-  const patterns = [
-    { type: 1004, regex: /(?:orpheus:\/\/mv\/|[#/]mv\?id=|\/mv\/)(\d+)/i },
-    { type: 10, regex: /(?:orpheus:\/\/album\/|[#/]album\?id=|\/album\/)(\d+)/i },
-    { type: 1000, regex: /(?:orpheus:\/\/playlist\/|[#/]playlist\?id=|\/playlist\/)(\d+)/i },
-    { type: 1, regex: /(?:orpheus:\/\/song\/|[#/]song\?id=|\/song\/)(\d+)/i },
-  ]
-
-  for (const item of patterns) {
+  for (const item of TARGET_URL_PATTERNS) {
     const matched = url.match(item.regex)
     const parsedId = toValidResourceId(matched && matched[1])
     if (parsedId) return { type: item.type, id: parsedId }
@@ -96,9 +90,27 @@ export const getBreakingNewsDetailCacheKey = banner => {
   return `${type || 'unknown'}:${id || 'no-id'}:${url}`
 }
 
+function setCachedDetail(key, detail) {
+  if (detailCache.has(key)) detailCache.delete(key)
+  detailCache.set(key, detail)
+  while (detailCache.size > MAX_DETAIL_CACHE_SIZE) {
+    const oldestKey = detailCache.keys().next().value
+    if (oldestKey === undefined) break
+    detailCache.delete(oldestKey)
+  }
+}
+
 export const getCachedBreakingNewsDetail = banner => {
   const key = getBreakingNewsDetailCacheKey(banner)
   return detailCache.get(key) || null
+}
+
+export function clearBreakingNewsDetailCache() {
+  cacheGeneration += 1
+  detailCache.clear()
+  pendingDetailRequests.clear()
+  queuedPrefetchKeys.clear()
+  prefetchQueue.length = 0
 }
 
 const preloadImage = (url, timeoutMs = 2200) => new Promise(resolve => {
@@ -139,7 +151,7 @@ async function fetchBreakingNewsDetail(banner) {
     const rawSongs = Array.isArray(songRes?.songs) ? songRes.songs : []
     if (rawSongs.length === 0) throw new Error('未获取到歌曲信息')
 
-    const songs = mapSongsPlayableStatus(rawSongs) || rawSongs
+    const songs = mapSongsPlayableStatus(rawSongs, songRes?.privileges) || rawSongs
     const song = songs[0]
     const artistText = (song?.ar || []).map(item => item?.name).filter(Boolean).join(' / ') || '未知歌手'
     const albumName = song?.al?.name || '未知专辑'
@@ -240,26 +252,19 @@ export async function getBreakingNewsDetail(banner, options = {}) {
   const pendingDetail = pendingDetailRequests.get(key)
   if (pendingDetail) return pendingDetail
 
+  const generation = cacheGeneration
   const request = fetchBreakingNewsDetail(banner)
-    .then(async detail => {
-      if (options.preloadCover !== false) await preloadImage(detail?.cover)
-      detailCache.set(key, detail)
+    .then(detail => {
+      if (options.preloadCover !== false) void preloadImage(detail?.cover)
+      if (generation === cacheGeneration) setCachedDetail(key, detail)
       return detail
     })
     .finally(() => {
-      pendingDetailRequests.delete(key)
+      if (pendingDetailRequests.get(key) === request) pendingDetailRequests.delete(key)
     })
 
   pendingDetailRequests.set(key, request)
   return request
-}
-
-const scheduleIdleTask = callback => {
-  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-    window.requestIdleCallback(callback, { timeout: 1800 })
-    return
-  }
-  setTimeout(callback, 700)
 }
 
 const runPrefetchQueue = async () => {
@@ -271,7 +276,7 @@ const runPrefetchQueue = async () => {
 
   if (prefetchQueue.length > 0) {
     prefetchScheduled = true
-    scheduleIdleTask(runPrefetchQueue)
+    void runIdleTask(runPrefetchQueue, { timeout: 1800, fallbackDelay: 700 })
   }
 }
 
@@ -301,5 +306,5 @@ export function prefetchBreakingNewsDetails(banners = [], options = {}) {
 
   if (prefetchScheduled || prefetchQueue.length === 0) return
   prefetchScheduled = true
-  scheduleIdleTask(runPrefetchQueue)
+  void runIdleTask(runPrefetchQueue, { timeout: 1800, fallbackDelay: 700 })
 }

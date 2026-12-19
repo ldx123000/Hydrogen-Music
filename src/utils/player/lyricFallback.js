@@ -4,7 +4,7 @@ import { search as searchMusic } from '../../api/other'
 import { getLyric } from '../../api/song'
 import { getCloudLyric } from '../../api/cloud'
 import pinia from '../../store/pinia'
-import { useCloudStore } from '../../store/cloudStore'
+import { useCloudStore, getCloudFileId } from '../../store/cloudStore'
 import { useUserStore } from '../../store/userStore'
 import { createUnavailableLyric, hasUsableLyricPayload, splitCombinedCloudLyricPayload } from './lyricPayload'
 
@@ -68,7 +68,7 @@ export function markCloudDiskSong(song, cloudItem = {}) {
     return {
         ...normalizeCloudSongArtists(song),
         hmCloudDisk: true,
-        hmCloudId: cloudItem?.id ?? cloudItem?.songId ?? '',
+        hmCloudId: getCloudFileId(cloudItem),
         hmCloudFileName: cloudItem?.fileName || '',
         hmCloudSongName: cloudItem?.songName || '',
     }
@@ -182,7 +182,7 @@ function getSongIdLike(value) {
 
 function resolveCloudDiskSong(songOrId) {
     const song = songOrId && typeof songOrId === 'object' ? songOrId : null
-    const trackId = getSongIdLike(song || songOrId)
+    const trackId = getSongIdLike(song?.hmCloudId || songOrId)
     const cloudItem = trackId && useCloudStore(pinia).itemsByTrackId.get(trackId)
     if (!cloudItem) return song
 
@@ -345,22 +345,23 @@ function scorePublicLyricCandidate(candidate, song) {
     return score
 }
 
-function buildPublicLyricQuery(song, options = {}) {
+function buildPublicLyricQuery(song) {
     const title = getSongTitle(song)
     if (!title) return null
 
-    const { includeArtist = true, includeAlbum = true } = options
     const artists = getMeaningfulArtistNames(song)
     const durationSec = getSongDurationSec(song)
     if (!artists.length && !durationSec) return null
 
-    const params = new URLSearchParams()
-    params.set('track_name', title)
-    if (includeArtist && artists[0]) params.set('artist_name', artists[0])
+    // LRCLIB 的精确接口要求歌手名，搜索接口允许只传标题，再由本地核对时长。
+    const search = new URLSearchParams({ track_name: title })
+    if (!artists.length) return { search }
+    const exact = new URLSearchParams(search)
+    exact.set('artist_name', artists[0])
     const albumName = getAlbumName(song)
-    if (includeAlbum && albumName) params.set('album_name', albumName)
-    if (durationSec) params.set('duration', String(durationSec))
-    return params
+    if (albumName) exact.set('album_name', albumName)
+    if (durationSec > 0 && durationSec <= 3600) exact.set('duration', String(durationSec))
+    return { exact, search }
 }
 
 async function requestPublicLyricEndpoint(endpoint, params) {
@@ -396,20 +397,22 @@ function pickPublicLyricCandidate(results, song) {
     return best ? buildPublicLyricPayload(best) : null
 }
 
-async function findPublicCloudLyricFallback(song) {
-    const exactParams = buildPublicLyricQuery(song)
-    const searchParams = buildPublicLyricQuery(song, { includeArtist: false, includeAlbum: false })
-    if (!exactParams && !searchParams) return null
+async function findPublicCloudLyricFallback(song, isActive) {
+    const query = buildPublicLyricQuery(song)
+    if (!query || !isActive()) return null
 
-    const exactResult = await requestPublicLyricEndpoint('get', exactParams)
-    const exactLyric = pickPublicLyricCandidate(exactResult, song)
-    if (hasUsableLyricPayload(exactLyric)) return exactLyric
+    if (query.exact) {
+        const exactResult = await requestPublicLyricEndpoint('get', query.exact)
+        if (!isActive()) return null
+        const exactLyric = pickPublicLyricCandidate(exactResult, song)
+        if (hasUsableLyricPayload(exactLyric)) return exactLyric
+    }
 
-    const searchResult = await requestPublicLyricEndpoint('search', searchParams || exactParams)
+    const searchResult = await requestPublicLyricEndpoint('search', query.search)
     return pickPublicLyricCandidate(searchResult, song)
 }
 
-async function findNcmCloudLyricFallback(song) {
+async function findNcmCloudLyricFallback(song, isActive) {
     const keywordList = getSearchKeywordList(song)
     if (keywordList.length === 0) return null
 
@@ -417,6 +420,7 @@ async function findNcmCloudLyricFallback(song) {
     const seenCandidateIds = new Set()
 
     for (const keywords of keywordList) {
+        if (!isActive()) return null
         const result = await searchMusic({
             keywords,
             type: 1,
@@ -438,6 +442,7 @@ async function findNcmCloudLyricFallback(song) {
         .sort((a, b) => b.score - a.score)
 
     for (const { candidate } of scoredCandidates) {
+        if (!isActive()) return null
         try {
             const lyric = await getLyric(candidate.id)
             if (hasUsableLyricPayload(lyric)) return lyric
@@ -465,18 +470,18 @@ async function findEmbeddedCloudLyric(song) {
     return null
 }
 
-async function findCloudLyricFallback(song) {
+async function findCloudLyricFallback(song, isActive) {
     const embeddedCloudLyric = await findEmbeddedCloudLyric(song)
     if (hasUsableLyricPayload(embeddedCloudLyric)) return embeddedCloudLyric
 
-    const ncmFallbackLyric = await findNcmCloudLyricFallback(song)
+    const ncmFallbackLyric = await findNcmCloudLyricFallback(song, isActive)
     if (hasUsableLyricPayload(ncmFallbackLyric)) return withLyricSource(ncmFallbackLyric, 'netease-search')
-    return findPublicCloudLyricFallback(song)
+    return findPublicCloudLyricFallback(song, isActive)
 }
 
-async function getCloudLyricFallback(song) {
+async function getCloudLyricFallback(song, isActive) {
     const cacheKey = getCloudLyricFallbackCacheKey(song)
-    return cloudLyricFallbackCache.load(cacheKey, () => findCloudLyricFallback(song)).catch(error => {
+    return cloudLyricFallbackCache.load(cacheKey, () => findCloudLyricFallback(song, isActive)).catch(error => {
         console.warn('查找云盘备用歌词失败:', error)
         return null
     })
@@ -501,9 +506,13 @@ export async function getLyricWithCloudFallback(songOrId) {
 
     if (hasUsableLyricPayload(primaryLyric)) return primaryLyric
 
-    if (hasCloudContext && userId === getCurrentCloudLyricUserId()) {
-        const fallbackLyric = await getCloudLyricFallback(song)
-        if (hasUsableLyricPayload(fallbackLyric)) return fallbackLyric
+    if (hasCloudContext) {
+        const user = useUserStore(pinia)
+        const isActive = () => !user.localOnlyMode && userId === getCurrentCloudLyricUserId()
+        if (isActive()) {
+            const fallbackLyric = await getCloudLyricFallback(song, isActive)
+            if (isActive() && hasUsableLyricPayload(fallbackLyric)) return fallbackLyric
+        }
     }
 
     if (primaryError) throw primaryError

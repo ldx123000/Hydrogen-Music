@@ -5,8 +5,12 @@ import { storeToRefs } from 'pinia'
 import { getPreferredQuality } from './quality'
 import { localAssets } from './player/playbackCache'
 import { initializeCurrentAccountSession } from './accountSession'
+import { clearAccountScopedState } from './accountState'
 import { hasStoredBiliSession, migrateLegacyBiliSession } from './biliSession'
 import { migrateLegacyAuthSession } from './authority'
+import { noticeOpen } from './dialog'
+import { registerRequestHandlers } from './request'
+import { runIdleTask } from './player/idleTask'
 import { getCachedSettingsSnapshot, getSettingsSnapshot, setCachedSettingsSnapshot } from './settingsSnapshot'
 import { initPlayerExternalBridge, loadLastSong } from './player/lazy'
 import { applyCustomFontStyle, syncDesktopLyricCustomFont } from './setFont'
@@ -15,6 +19,11 @@ import { resolveInitialHifiOutputMode } from './hifiOutputModeMigration'
 import settingsSchema from '../shared/settingsSchema.js'
 
 const { normalizeSettings } = settingsSchema
+
+registerRequestHandlers({
+    onAuthExpired: () => clearAccountScopedState({ clearSessionCookies: true }),
+    onNotice: noticeOpen,
+})
 
 const playerStore = usePlayerStore()
 const { quality, lyricSize, tlyricSize, rlyricSize, lyricInterludeTime, searchAssistLimit, showSongTranslation, gaplessPlayback, audioVisualizer, localHifiOutput, localHifiOutputMode, localHifiMpvPath, localHifiAudioDevice } = storeToRefs(playerStore)
@@ -25,6 +34,7 @@ let baseInitPromise = null
 let deferredInitPromise = null
 let deferredInitScheduled = false
 let customFontResolveToken = 0
+let savedSettingsToApply = null
 
 function scanMusicDeferred(options) {
     void import('./locaMusic')
@@ -34,11 +44,7 @@ function scanMusicDeferred(options) {
         })
 }
 
-const idle = typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function'
-    ? callback => window.requestIdleCallback(callback, { timeout: 1000 })
-    : callback => setTimeout(() => callback({ didTimeout: false, timeRemaining: () => 0 }), 500)
-
-function applyLocalSettings(settings, { hydrateLocalMusic = false } = {}) {
+function applyLocalSettings(settings, { hydrateLocalMusic = false, silentScan = false } = {}) {
     const { downloadFolder, localFolder } = settings.local
     const previous = localStore.localFolderSettings
     const downloadChanged = localStore.downloadedFolderSettings !== downloadFolder
@@ -55,7 +61,8 @@ function applyLocalSettings(settings, { hydrateLocalMusic = false } = {}) {
         localStore.localMusicFolder = null
         localStore.localMusicClassify = null
         localStore.updateLookupIndex('local')
-        windowApi.clearLocalMusicData('local')
+        const keepCache = localFolder.some(folder => previous.includes(folder))
+        windowApi.clearLocalMusicData('local', keepCache)
     }
     localStore.downloadedFolderSettings = downloadFolder
     localStore.localFolderSettings = localFolder
@@ -63,10 +70,10 @@ function applyLocalSettings(settings, { hydrateLocalMusic = false } = {}) {
 
     if (!hydrateLocalMusic) return
     if (downloadFolder && !localStore.downloadedMusicFolder) {
-        scanMusicDeferred({ type: 'downloaded', refresh: false })
+        scanMusicDeferred({ type: 'downloaded', refresh: false, silent: silentScan })
     }
     if (localFolder.length && !localStore.localMusicFolder) {
-        scanMusicDeferred({ type: 'local', refresh: false })
+        scanMusicDeferred({ type: 'local', refresh: false, silent: silentScan })
     }
 }
 
@@ -93,6 +100,28 @@ export function applySettingsSnapshot(settings, options = {}) {
     return normalizedSettings
 }
 
+export async function saveSettingsSnapshot(settings) {
+    // 主进程按顺序写入。连续保存只扫描一次，最后一次写入失败则应用上一次成功的配置。
+    const token = ++customFontResolveToken
+    let saved
+    try {
+        saved = await windowApi.setSettings(JSON.stringify(settings))
+    } catch (error) {
+        if (token === customFontResolveToken && savedSettingsToApply) {
+            const previous = savedSettingsToApply
+            savedSettingsToApply = null
+            applySettingsSnapshot(previous, { hydrateLocalMusic: true, silentScan: true })
+        }
+        throw error
+    }
+    if (token !== customFontResolveToken) {
+        savedSettingsToApply = saved
+        return null
+    }
+    savedSettingsToApply = null
+    return applySettingsSnapshot(saved, { hydrateLocalMusic: true })
+}
+
 function persistResolvedCustomFont(settings, resolvedCustomFont, resolvedCustomFontLabel = '') {
     if (!settings || !resolvedCustomFont) return
 
@@ -115,9 +144,9 @@ function persistResolvedCustomFont(settings, resolvedCustomFont, resolvedCustomF
     })
 
     setCachedSettingsSnapshot(nextSettings)
-    try {
-        if (typeof windowApi !== 'undefined') windowApi?.setSettings?.(JSON.stringify(nextSettings))
-    } catch (_) {}
+    windowApi.setSettings(JSON.stringify(nextSettings)).catch(error => {
+        console.warn('保存字体设置失败:', error)
+    })
 }
 
 function applyCustomFontSetting(settings) {
@@ -141,9 +170,12 @@ function applyCustomFontSetting(settings) {
             if (token !== customFontResolveToken) return
             if (!resolvedFont) return
 
-            applyCustomFontStyle(resolvedFont, resolvedFontLabel)
-            syncDesktopLyricCustomFont(resolvedFont, resolvedFontLabel)
-            persistResolvedCustomFont(getCachedSettingsSnapshot(), resolvedFont, resolvedFontLabel)
+            const nextLabel = resolvedFontLabel || ''
+            if (resolvedFont !== insertedFont || nextLabel !== customFontLabel) {
+                applyCustomFontStyle(resolvedFont, nextLabel)
+                persistResolvedCustomFont(getCachedSettingsSnapshot(), resolvedFont, nextLabel)
+            }
+            syncDesktopLyricCustomFont(resolvedFont, nextLabel)
         })
         .catch(() => {})
 }
@@ -155,21 +187,6 @@ function resetStartupPlayerState() {
         playerStore.currentIndex = 0
         playerStore.songId = null
     }
-}
-
-function scheduleSirenDurationPreload() {
-    const enabled = () => userStore.sirenPage && !userStore.localOnlyMode
-    if (!enabled()) return
-    idle(async () => {
-        try {
-            if (!enabled()) return
-            const { useSirenStore } = await import('../store/sirenStore')
-            const sirenStore = useSirenStore()
-            await sirenStore.preloadAllDurations(enabled)
-        } catch (error) {
-            console.warn('预加载塞壬时长失败:', error)
-        }
-    })
 }
 
 async function runBaseAppInit() {
@@ -206,18 +223,14 @@ async function runDeferredAppInit() {
     const mediaSessionReadyPromise = import('./mediaSession').then(({ initMediaSession }) => initMediaSession())
         .catch(error => console.warn('初始化系统媒体控制失败:', error))
 
-    if (!userStore.localOnlyMode) {
-        try {
-            await initializeCurrentAccountSession()
-        } catch (error) {
-            console.error('用户信息加载失败:', error)
-        }
-    }
-
-    await loadLastSong().catch(error => console.error('恢复上次播放失败:', error))
+    const accountReady = userStore.localOnlyMode ? null : initializeCurrentAccountSession()
+        .catch(error => console.error('用户信息加载失败:', error))
+    await Promise.all([
+        accountReady,
+        loadLastSong(accountReady).catch(error => console.error('恢复上次播放失败:', error)),
+    ])
     if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('listenTogether:startup-ready'))
 
-    scheduleSirenDurationPreload()
     await mediaSessionReadyPromise
     return settings
 }
@@ -237,9 +250,9 @@ export function scheduleDeferredAppInit() {
     if (deferredInitScheduled) return
     deferredInitScheduled = true
 
-    idle(() => {
+    void runIdleTask(() => {
         void ensureDeferredAppInit()
-    })
+    }, { timeout: 1000, fallbackDelay: 500 })
 }
 
 export const init = async () => {

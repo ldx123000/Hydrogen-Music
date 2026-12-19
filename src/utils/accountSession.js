@@ -25,6 +25,10 @@ function isAccountSessionTokenActive(token) {
     return token === accountSessionToken
 }
 
+function isOnlineSessionActive(token) {
+    return isAccountSessionTokenActive(token) && !userStore.localOnlyMode
+}
+
 // 区分「登录失效」与「临时故障」：只有前者才允许清空登录态。
 // 冷启动时内嵌 Node 刚就绪，getUserProfile 可能因超时/网络抖动失败，
 // 若一律走 clearCurrentAccountSessionState 会把存储的 MUSIC_U 误杀，
@@ -37,13 +41,13 @@ function isAuthError(error) {
         || /需要登录|请先登录|not\s*login|invalid\s*session/i.test(text)
 }
 
-function scheduleCloudDiskDataPreload(profile) {
+function scheduleCloudDiskDataPreload(profile, token) {
     const userId = profile?.userId
     if (!userId || !userStore.cloudDiskPage) return
 
     const normalizedUserId = String(userId)
     void runIdleTask(async () => {
-        if (!isLogin() || String(userStore.user?.userId || '') !== normalizedUserId || !userStore.cloudDiskPage) return
+        if (!isOnlineSessionActive(token) || !isLogin() || String(userStore.user?.userId || '') !== normalizedUserId || !userStore.cloudDiskPage) return
 
         const cloudStore = useCloudStore(pinia)
         await cloudStore.refreshCloudData(normalizedUserId, { maxAge: cloudDiskDataPreloadMaxAge })
@@ -63,7 +67,10 @@ async function ensureCsrfCookie(token) {
 
 async function hydrateAccountSession(token) {
     const profileResult = await getUserProfile()
-    if (!isAccountSessionTokenActive(token)) return null
+    if (!isOnlineSessionActive(token)) return null
+    if (profileResult?.code != null && profileResult.code != 200) {
+        throw new Error(profileResult.message || profileResult.msg || '加载账号信息失败')
+    }
 
     const profile = profileResult?.profile || null
     userStore.updateUser(profile)
@@ -74,24 +81,35 @@ async function hydrateAccountSession(token) {
         return profile
     }
 
-    // 两个请求只依赖用户 ID。分别更新，单个失败不阻塞另一项。
-    const isCurrent = () => isAccountSessionTokenActive(token) && userStore.user?.userId === profile.userId
+    // 仅刷新仍属于当前会话、且请求期间没有被用户编辑过的数据。
+    const account = userStore.user
+    const likes = userStore.likelist
+    const favoriteId = userStore.favoritePlaylistId
+    const isCurrent = () => isOnlineSessionActive(token) && userStore.user === account
     await Promise.all([
         getLikelist(profile.userId).then(result => {
-            if (isCurrent()) userStore.updateLikelist(result?.ids)
+            if (!isCurrent() || userStore.likelist !== likes) return
+            if (!Array.isArray(result?.ids) || (result.code != null && result.code != 200)) {
+                throw new Error('未获取到喜欢列表')
+            }
+            userStore.updateLikelist(result.ids)
         }).catch(error => {
-            if (isCurrent()) userStore.updateLikelist([])
+            if (!isCurrent()) return
+            if (!userStore.likelist) userStore.updateLikelist([])
             console.error('加载喜欢列表失败:', error)
         }),
-        getUserPlaylist({ uid: profile.userId, limit: 50, offset: 0, timestamp: Date.now() }).then(result => {
-            if (isCurrent()) userStore.updateFavoritePlaylistMeta(resolveFavoritePlaylistMeta(result?.playlist, profile.userId))
+        getUserPlaylist({ uid: profile.userId, limit: 5, offset: 0, timestamp: Date.now() }).then(result => {
+            if (!isCurrent() || userStore.favoritePlaylistId !== favoriteId) return
+            if (!Array.isArray(result?.playlist) || (result.code != null && result.code != 200)) {
+                throw new Error('未获取到喜欢歌单信息')
+            }
+            userStore.updateFavoritePlaylistMeta(resolveFavoritePlaylistMeta(result.playlist, profile.userId))
         }).catch(error => {
-            if (isCurrent()) userStore.updateFavoritePlaylistMeta(null)
-            console.error('加载喜欢歌单信息失败:', error)
+            if (isCurrent()) console.error('加载喜欢歌单信息失败:', error)
         }),
     ])
     if (!isCurrent()) return null
-    scheduleCloudDiskDataPreload(profile)
+    scheduleCloudDiskDataPreload(profile, token)
     return profile
 }
 
@@ -109,12 +127,14 @@ export async function initializeCurrentAccountSession() {
     }
 
     await clearAccountScopedState({ clearCookies: false, clearSessionCookies: true, clearStores: false })
+    if (!isOnlineSessionActive(token)) return null
     await ensureCsrfCookie(token)
-    if (!isAccountSessionTokenActive(token)) return null
+    if (!isOnlineSessionActive(token)) return null
 
     try {
         return await hydrateAccountSession(token)
     } catch (error) {
+        if (!isOnlineSessionActive(token)) return null
         if (isAuthError(error)) {
             await clearCurrentAccountSessionState(token)
         }
@@ -133,10 +153,16 @@ export async function applyLoginSession(data) {
     if (!isAccountSessionTokenActive(token)) return null
 
     try {
-        if (!isLogin()) throw new Error('登录失败，未获取到登录凭证')
+        if (!isLogin()) {
+            await clearCurrentAccountSessionState(token)
+            throw new Error('登录失败，未获取到登录凭证')
+        }
         const profile = await hydrateAccountSession(token)
         if (!isAccountSessionTokenActive(token)) return null
-        if (!profile?.userId) throw new Error('登录失败，未获取到账号信息，请重试')
+        if (!profile?.userId) {
+            await clearCurrentAccountSessionState(token)
+            throw new Error('登录失败，未获取到账号信息，请重试')
+        }
         return profile
     } catch (error) {
         if (isAuthError(error)) {

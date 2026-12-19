@@ -1,6 +1,5 @@
-const dbus = require('dbus-next');
-const {ipcMain, app} = require ('electron');
-const Player = require ("mpris-service");
+const { ipcMain, app } = require('electron');
+const Player = require('mpris-service');
 const { buildMprisMetadata } = require('./mprisMetadata');
 
 const mprisState = {
@@ -58,11 +57,7 @@ function createMpris(window){
   player.on('play', () => getRenderer()?.send('play'));
   player.on('pause', () => getRenderer()?.send('pause'));
   player.on('stop', () => getRenderer()?.send('pause'));
-  player.on('quit', () => {
-    const renderer = getRenderer();
-    if (renderer) renderer.send('player-save');
-    else app.quit();
-  });
+  player.on('quit', () => app.quit());
   player.on('seek', offset => {
     const currentPosition = Number(player.getPosition?.() || 0);
     const nextPosition = Math.max(0, currentPosition + Number(offset || 0));
@@ -109,10 +104,6 @@ function createMpris(window){
     player.seeked(position * 1000 * 1000);
   });
 
-  ipcMain.on('seeked', (e, position) => {
-    player.seeked(position * 1000 * 1000);
-  });
-
   ipcMain.on('switchRepeatMode', (e, mode) => {
     switch (mode) {
       case 'off':
@@ -137,30 +128,6 @@ function createMpris(window){
 
 }
 
-async function createDbus(window) {
-  const bus = dbus.sessionBus();
-  const Variant = dbus.Variant;
-
-  const osdService = await bus.getProxyObject(
-    'org.osdlyrics.Daemon',
-    '/org/osdlyrics/Lyrics'
-  );
-
-  const osdInterface = osdService.getInterface('org.osdlyrics.Lyrics');
-
-  ipcMain.on('sendLyrics', async (e, {track, lyrics}) => {
-    const metadata = {
-      title: new Variant('s', track.name),
-      artist: new Variant('s', track.ar.map(ar => ar.name).join(', ')),
-    };
-
-    await osdInterface.SetLyricContent(metadata, Buffer.from(lyrics));
-
-    window.webContents.send('saveLyricFinished');
-  });
-}
-
 module.exports = {
   createMpris,
-  createDbus
 };

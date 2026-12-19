@@ -24,7 +24,8 @@ function normalizeInterval(interval) {
 
 export function getSafeCurrentSeek() {
     try {
-        const seek = currentMusic.value?.seek?.()
+        const playback = currentMusic.value
+        const seek = playback?.state?.() === 'loading' ? null : playback?.seek?.()
         if (Number.isFinite(seek)) return seek
     } catch (error) {
         console.warn('获取播放进度失败:', error)

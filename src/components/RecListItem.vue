@@ -18,14 +18,15 @@
   const recTitleEN = ref('')
   const recommendationList = ref([{}])
   let recommendationLoaded = false
+  let recommendationLoading = false
 
   onActivated(() => {
-    if (recommendationLoaded && Array.isArray(recommendationList.value) && recommendationList.value.length > 0) return
+    if (recommendationLoading || (recommendationLoaded && Array.isArray(recommendationList.value) && recommendationList.value.length > 0)) return
     /**
      * 第一个参数为推荐歌手的国家,第二个为推荐歌单请求数量，第三个为最新专辑的国家，
      * 最后为当前列表的类型
      */
-    loadData(1, 10, 'all', recType.value)
+    void loadData(1, 10, 'all', recType.value)
   })
   //设置标题
   const setTitle = (cn, en) => {
@@ -34,45 +35,58 @@
   }
   //随机选取数据
   const shuffleData = (originData, limit, total) => {
-    let indexs = [];
-    while (indexs.length < limit) {
-        let num = parseInt(Math.random() * total)
-        if (!indexs.includes(num)) indexs.push(num)
-        else indexs = [];
+    if (!Array.isArray(originData) || originData.length === 0) return []
+    const poolSize = Math.min(originData.length, Number.isFinite(total) && total > 0 ? total : originData.length)
+    const count = Math.min(Math.max(0, limit), poolSize)
+    const indices = Array.from({ length: poolSize }, (_, index) => index)
+    for (let i = 0; i < count; i++) {
+        const swapIdx = i + Math.floor(Math.random() * (poolSize - i))
+        const tmp = indices[i]
+        indices[i] = indices[swapIdx]
+        indices[swapIdx] = tmp
     }
-    return originData.filter((item,index) => {
-        return indexs.includes(index)
-    });
+    const selected = new Set(indices.slice(0, count))
+    return originData.filter((_, index) => selected.has(index))
   }
 
   //加载数据
   async function loadData(artistNation,limit,albumNation,recType) {
-    if(recType == 0) {
-        const listData = await getRecommendedSongList(limit)
-        recommendationList.value = listData.result
-        setTitle("推荐歌单", "RECOMMENDED SONG LIST")
-    } else if(recType == 1) {
-        const listData = await getRecommendedArtists(artistNation)
-        setTitle("推荐歌手", "RECOMMENDED ARTISTS")
-        recommendationList.value = shuffleData(listData.artists, 5, 50)
-    } else if(recType == 2) {
-        const listData = await getNewAlbum({
-            limit: limit,
-            area: albumNation
-        })
-        setTitle("最新专辑", "NEWEST ALBUM")
-        recommendationList.value = listData.albums
-    } else if(recType == 3) {
-        const listData = await getTopList()
-        setTitle("排行榜", "TOP LIST")
-        //选取指定排行榜
-        let indexs = [0,3,8,11,15]
-        recommendationList.value = listData.list.filter((item,index) => {
-            return indexs.includes(index)
-        });;
+    recommendationLoading = true
+    try {
+      let nextList = null
+      if(recType == 0) {
+          setTitle("推荐歌单", "RECOMMENDED SONG LIST")
+          const listData = await getRecommendedSongList(limit)
+          if (Array.isArray(listData?.result)) nextList = listData.result
+      } else if(recType == 1) {
+          setTitle("推荐歌手", "RECOMMENDED ARTISTS")
+          const listData = await getRecommendedArtists(artistNation)
+          if (Array.isArray(listData?.artists)) nextList = shuffleData(listData.artists, 5, 50)
+      } else if(recType == 2) {
+          setTitle("最新专辑", "NEWEST ALBUM")
+          const listData = await getNewAlbum({
+              limit: limit,
+              area: albumNation
+          })
+          if (Array.isArray(listData?.albums)) nextList = listData.albums
+      } else if(recType == 3) {
+          setTitle("排行榜", "TOP LIST")
+          const listData = await getTopList()
+          //选取指定排行榜
+          if (Array.isArray(listData?.list)) {
+              const indexs = [0,3,8,11,15]
+              nextList = listData.list.filter((_, index) => indexs.includes(index))
+          }
+      }
+      if (nextList && nextList.length > 0) {
+          recommendationList.value = nextList
+          recommendationLoaded = true
+      }
+    } catch (err) {
+      console.warn('加载推荐列表失败:', err)
+    } finally {
+      recommendationLoading = false
     }
-    recommendationLoaded = true
-    // console.log(recommendationList.value)
   }
 
   const checkDetail = (id) => {

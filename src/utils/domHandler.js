@@ -1,5 +1,5 @@
 export const absolutePosition = (element, target, horizontalAlign = 'auto', horizontalTarget = target) => {
-    if (element) {
+    if (element && target && horizontalTarget) {
         let elementDimensions = {
             width: element.getBoundingClientRect().width,
             height: element.offsetHeight || Math.min(parseInt(element.style.maxHeight.slice(0, -2)), element.scrollHeight + 16),

@@ -84,6 +84,7 @@ export const addToNext = lazyPlayerExport('addToNext');
 export const addToNextLocal = lazyPlayerExport('addToNextLocal');
 export const enforceLocalOnlyPlayback = lazyPlayerExport('enforceLocalOnlyPlayback');
 export const restoreOnlinePlayback = lazyPlayerExport('restoreOnlinePlayback');
+export const clearPlaylist = lazyPlayerExport('clearPlaylist');
 export const savePlaylist = lazyPlayerExport('savePlaylist');
 export const musicVideoCheck = lazyPlayerExport('musicVideoCheck');
 export const initPlayerExternalBridge = lazyPlayerExport('initPlayerExternalBridge');

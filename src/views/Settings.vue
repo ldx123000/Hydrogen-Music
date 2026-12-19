@@ -1,9 +1,9 @@
 <script setup>
 const appVersion = __APP_VERSION__
-import { computed, ref, onActivated, onBeforeUnmount, watch } from 'vue'
+import { computed, ref, onActivated, onDeactivated, onBeforeUnmount, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { noticeOpen, dialogOpen } from '@/utils/dialog'
-import { applySettingsSnapshot } from '@/utils/initApp'
+import { saveSettingsSnapshot } from '@/utils/initApp'
 import { getVipInfo } from '@/api/user'
 import { isLogin } from '@/utils/authority'
 import { useUserStore } from '@/store/userStore'
@@ -20,7 +20,7 @@ import { buildFontOptions, loadSystemFontOptions, resolveSystemFontLabel, resolv
 import { markHifiOutputModeConfigured, resolveInitialHifiOutputMode } from '@/utils/hifiOutputModeMigration'
 import settingsSchema from '@/shared/settingsSchema.js'
 
-const { MUSIC_LEVEL_OPTIONS, normalizeSettings } = settingsSchema
+const { MUSIC_LEVEL_OPTIONS, getDefaultSettings, normalizeSettings } = settingsSchema
 
 const router = useRouter()
 const userStore = useUserStore()
@@ -95,7 +95,6 @@ const videoFolder = ref(null)
 const localFolder = ref([])
 const shortcutsList = ref(null)
 const selectedShortcut = ref(null)
-const newShortcut = ref([])
 const shortcutCharacter = ['=', '-', '~', '@', '#', '$', '[', ']', ';', "'", ',', '.', '/', '!']
 const customFont = ref('')
 const customFontLabel = ref('')
@@ -116,11 +115,15 @@ const showUpdateDialog = ref(false)
 const newVersion = ref('')
 let updateListenersInitialized = false
 let removeUpdateListeners = null
+let settingsLoaded = false
+let shortcutsSuspended = false
+let modeChangeToken = 0
 const PERFORMANCE_CONFIRM_MESSAGE = '开启后此功能会消耗一定性能且可能造成卡顿，确定开启吗？'
 const GAPLESS_CONFIRM_MESSAGE = '开启后会提前预缓冲下一首音频，可能增加网络流量和内存占用，确定开启吗？'
 const LOCAL_HIFI_OUTPUT_CONFIRM_MESSAGE = '开启后本地音乐会使用 MPV 后端输出，独占模式会占用音频设备，确定开启吗？'
 
 const loadVipInfo = async () => {
+    const token = modeChangeToken
     const requestUserId = userStore.user?.userId
     if (userStore.localOnlyMode || !requestUserId || !isLogin()) {
         vipInfo.value = null
@@ -129,10 +132,10 @@ const loadVipInfo = async () => {
 
     try {
         const result = await getVipInfo()
-        if (userStore.user?.userId != requestUserId) return
+        if (token !== modeChangeToken || userStore.user?.userId != requestUserId) return
         vipInfo.value = result?.data || null
     } catch (error) {
-        if (userStore.user?.userId != requestUserId) return
+        if (token !== modeChangeToken || userStore.user?.userId != requestUserId) return
         console.error('加载 VIP 信息失败:', error)
         vipInfo.value = null
     }
@@ -165,6 +168,7 @@ const applySettingsToForm = settings => {
     quitApp.value = normalizedSettings.other.quitApp
     customFont.value = normalizedSettings.other.customFont
     customFontLabel.value = normalizedSettings.other.customFontLabel
+    settingsLoaded = true
 }
 
 onActivated(() => {
@@ -190,16 +194,7 @@ onActivated(() => {
 watch(
     () => playerStore.widgetState,
     (now, prev) => {
-        try {
-            const isLeavingToPlayer = prev === true && now === false
-            const inSettings = router.currentRoute.value?.name === 'settings'
-            if (isLeavingToPlayer && inSettings) {
-                saveSettings()
-                noticeOpen('设置已保存', 2)
-            }
-        } catch (_) {
-            // ignore
-        }
+        if (prev && !now && router.currentRoute.value.name === 'settings') void saveSettings()
     }
 )
 
@@ -214,7 +209,19 @@ const setupUpdateListeners = () => {
     })
 }
 
+const restoreSuspendedShortcuts = () => {
+    if (!shortcutsSuspended) return
+    shortcutsSuspended = false
+    selectedShortcut.value = null
+    windowApi.registerShortcuts()
+}
+
+onDeactivated(() => {
+    restoreSuspendedShortcuts()
+})
+
 onBeforeUnmount(() => {
+    restoreSuspendedShortcuts()
     removeUpdateListeners?.()
     removeUpdateListeners = null
     updateListenersInitialized = false
@@ -239,7 +246,8 @@ watch(
     }
 )
 
-const saveSettings = () => {
+const saveSettings = async () => {
+    if (!settingsLoaded) return
     const settings = {
         music: {
             level: musicLevel.value,
@@ -273,9 +281,18 @@ const saveSettings = () => {
         },
     }
 
-    const snapshot = applySettingsSnapshot(settings, { hydrateLocalMusic: true })
-    windowApi.setSettings(JSON.stringify(snapshot))
-    syncDesktopLyricCustomFont(snapshot.other.customFont, snapshot.other.customFontLabel)
+    try {
+        const snapshot = await saveSettingsSnapshot(settings)
+        if (!snapshot) return
+        shortcutsSuspended = false
+        selectedShortcut.value = null
+        syncDesktopLyricCustomFont(snapshot.other.customFont, snapshot.other.customFontLabel)
+        noticeOpen('设置已保存', 2)
+    } catch (error) {
+        restoreSuspendedShortcuts()
+        console.error('保存设置失败:', error)
+        noticeOpen('保存设置失败，请重试', 2)
+    }
 }
 
 const toggleRememberWindowSize = async () => {
@@ -336,11 +353,7 @@ const loadSystemFonts = async () => {
 // apply theme immediately when user changes
 watch(theme, val => setTheme(val))
 
-onBeforeRouteLeave((to, from, next) => {
-    saveSettings()
-    next()
-    noticeOpen('设置已保存', 2)
-})
+onBeforeRouteLeave(() => saveSettings())
 
 const routerChange = () => {
     router.back()
@@ -349,16 +362,16 @@ const routerChange = () => {
 const selectFolder = type => {
     if (type == 'download') {
         windowApi.openFile().then(path => {
-            downloadFolder.value = path
-        })
+            if (path) downloadFolder.value = path
+        }).catch(() => {})
     } else if (type == 'local') {
         windowApi.openFile().then(path => {
             if (path && localFolder.value.indexOf(path) == -1) localFolder.value.push(path)
-        })
+        }).catch(() => {})
     } else if (type == 'video') {
         windowApi.openFile().then(path => {
-            videoFolder.value = path
-        })
+            if (path) videoFolder.value = path
+        }).catch(() => {})
     }
 }
 const deleteLocalFolder = index => {
@@ -383,75 +396,38 @@ const changeShortcut = (id, type) => {
         id: id,
         type: type,
     }
+    if (shortcutsSuspended) return
+    shortcutsSuspended = true
     windowApi.unregisterShortcuts()
 }
-/**
- * author: yesplaymusic
- */
-const updateShortcut = () => {
-    let shortcut = []
-    newShortcut.value.map(e => {
-        if (e.keyCode >= 65 && e.keyCode <= 90) {
-            shortcut.push(e.code.replace('Key', ''))
-        } else if (['Control', 'Shift', 'Alt'].includes(e.key)) {
-            shortcut.push(e.key)
-        } else if (e.keyCode >= 48 && e.keyCode <= 57) {
-            shortcut.push(e.code.replace('Digit', ''))
-        } else if (e.keyCode >= 96 && e.keyCode <= 105) {
-            shortcut.push(e.code.replace('Numpad', 'num'))
-        } else if (e.keyCode >= 112 && e.keyCode <= 123) {
-            shortcut.push(e.code)
-        } else if (['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
-            shortcut.push(e.code.replace('Arrow', ''))
-        } else if (shortcutCharacter.includes(e.key)) {
-            shortcut.push(e.key)
-        }
-    })
-    const sortTable = {
-        Control: 1,
-        Shift: 2,
-        Alt: 3,
-    }
-    shortcut = shortcut.sort((a, b) => {
-        if (!sortTable[a] || !sortTable[b]) return 0
-        if (sortTable[a] - sortTable[b] <= -1) {
-            return -1
-        } else if (sortTable[a] - sortTable[b] >= 1) {
-            return 1
-        } else {
-            return 0
-        }
-    })
-    shortcut = shortcut.join('+')
-    return shortcut
-}
-const inputShortcut = k => {
-    if (!selectedShortcut.value) return
-    if (newShortcut.value.find(nk => nk.keyCode === k.keyCode)) return
-    else newShortcut.value.push(k)
-    if (
-        (k.keyCode >= 65 && k.keyCode <= 90) ||
-        (k.keyCode >= 48 && k.keyCode <= 57) ||
-        (k.keyCode >= 96 && k.keyCode <= 105) ||
-        (k.keyCode >= 112 && k.keyCode <= 123) ||
-        ['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown'].includes(k.key) ||
-        shortcutCharacter.includes(k.key)
-    ) {
-        if (selectedShortcut.value.type) shortcutsList.value.find(sc => sc.id == selectedShortcut.value.id).globalShortcut = updateShortcut()
-        else shortcutsList.value.find(sc => sc.id == selectedShortcut.value.id).shortcut = updateShortcut()
-        newShortcut.value = []
-    }
+const inputShortcut = event => {
+    const selected = selectedShortcut.value
+    if (!selected || event.repeat || event.isComposing) return
+    if (event.key === 'Escape') return restoreSuspendedShortcuts()
+
+    const { code, key } = event
+    let mainKey
+    if (/^Key[A-Z]$/.test(code)) mainKey = code.slice(3)
+    else if (/^Digit[0-9]$/.test(code)) mainKey = code.slice(5)
+    else if (/^Numpad[0-9]$/.test(code)) mainKey = 'num' + code.slice(6)
+    else if (/^F(?:[1-9]|1[0-2])$/.test(code)) mainKey = code
+    else if (['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown'].includes(key)) mainKey = key.slice(5)
+    else if (shortcutCharacter.includes(key)) mainKey = key
+    else return
+
+    event.preventDefault()
+    // 只记录主键按下时仍按住的修饰键。
+    const keys = []
+    if (event.metaKey) keys.push(window.process.platform === 'darwin' ? 'Command' : 'Super')
+    if (event.ctrlKey) keys.push('Control')
+    if (event.shiftKey) keys.push('Shift')
+    if (event.altKey) keys.push('Alt')
+    keys.push(mainKey)
+    const target = shortcutsList.value.find(item => item.id === selected.id)
+    target[selected.type ? 'globalShortcut' : 'shortcut'] = keys.join('+')
 }
 const setDefaultShortcuts = () => {
-    shortcutsList.value = [
-        { id: 'play', name: '播放/暂停', shortcut: 'CommandOrControl+P', globalShortcut: 'CommandOrControl+Alt+P' },
-        { id: 'last', name: '上一首', shortcut: 'CommandOrControl+Left', globalShortcut: 'CommandOrControl+Alt+Left' },
-        { id: 'next', name: '下一首', shortcut: 'CommandOrControl+Right', globalShortcut: 'CommandOrControl+Alt+Right' },
-        { id: 'volumeUp', name: '增加音量', shortcut: 'CommandOrControl+Up', globalShortcut: 'CommandOrControl+Alt+Up' },
-        { id: 'volumeDown', name: '减少音量', shortcut: 'CommandOrControl+Down', globalShortcut: 'CommandOrControl+Alt+Down' },
-        { id: 'processForward', name: '快进(3s)', shortcut: 'CommandOrControl+]', globalShortcut: 'CommandOrControl+Alt+]' },
-        { id: 'processBack', name: '后退(3s)', shortcut: 'CommandOrControl+[', globalShortcut: 'CommandOrControl+Alt+[' },
-    ]
+    shortcutsList.value = getDefaultSettings().shortcuts
 }
 const clearMusicVideo = () => {
     windowApi.clearUnusedVideo().then(result => {
@@ -460,6 +436,8 @@ const clearMusicVideo = () => {
             return
         } else if (result) noticeOpen('清除完毕', 3)
         else noticeOpen('删除失败', 3)
+    }).catch(() => {
+        noticeOpen('删除失败', 3)
     })
 }
 const togglePlayerFlag = key => {
@@ -578,10 +556,8 @@ const confirmLogout = () => {
     confirmAccountLogout(router)
 }
 const save = () => {
-    selectedShortcut.value = null
     setCustomFont()
-    saveSettings()
-    noticeOpen('设置已保存', 2)
+    void saveSettings()
 }
 const toGithub = () => {
     windowApi.toRegister('https://github.com/ldx123000/Hydrogen-Music')
@@ -632,23 +608,34 @@ const clearFmRecent = () => {
 }
 
 const toggleLocalOnlyMode = async () => {
+    const token = ++modeChangeToken
     userStore.localOnlyMode = !userStore.localOnlyMode
-    if (userStore.localOnlyMode) {
-        vipInfo.value = null
-        await enforceLocalOnlyPlayback()
-        noticeOpen('已切换为仅本地音乐模式', 2)
-        return
-    }
+    try {
+        if (userStore.localOnlyMode) {
+            vipInfo.value = null
+            await enforceLocalOnlyPlayback()
+            if (token === modeChangeToken) noticeOpen('已切换为仅本地音乐模式', 2)
+            return
+        }
 
-    await restoreOnlinePlayback()
-    await initializeCurrentAccountSession()
-    await loadVipInfo()
-    noticeOpen('已恢复在线音乐功能', 2)
+        await restoreOnlinePlayback()
+        if (token !== modeChangeToken) return
+        const previousUserId = userStore.user?.userId
+        await initializeCurrentAccountSession()
+        if (token !== modeChangeToken) return
+        // 账号变化时由上面的监听器加载会员信息。
+        if (userStore.user?.userId === previousUserId) await loadVipInfo()
+        if (token === modeChangeToken) noticeOpen('已恢复在线音乐功能', 2)
+    } catch (error) {
+        if (token !== modeChangeToken) return
+        console.error('切换音乐模式失败:', error)
+        noticeOpen(userStore.localOnlyMode ? '切换本地播放失败' : '恢复在线音乐功能失败，请稍后重试', 2)
+    }
 }
 </script>
 
 <template>
-    <div class="settings-page" @click="selectedShortcut = null">
+    <div class="settings-page" @click="restoreSuspendedShortcuts">
         <div class="view-control">
             <svg t="1669039513804" @click="routerChange()" class="router-last" viewBox="-107 -86 1195 1195" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="1053" width="200" height="200">
                 <path d="M716.608 1010.112L218.88 512.384 717.376 13.888l45.248 45.248-453.248 453.248 452.48 452.48z" p-id="1054"></path>
@@ -661,7 +648,7 @@ const toggleLocalOnlyMode = async () => {
         </div>
         <div class="settings-container">
             <h1 class="settings-title">设置</h1>
-            <div class="settings-user-info" v-if="!userStore.localOnlyMode && isLogin()">
+            <div class="settings-user-info" v-if="!userStore.localOnlyMode && isLogin() && userStore.user">
                 <div class="user">
                     <div class="user-head">
                         <img :src="userStore.user.avatarUrl + '?param=300y300'" alt="" />

@@ -1,5 +1,5 @@
 import { createApp } from 'vue'
-import { installLogSanitizer } from './utils/logSanitizer'
+import { installLogSanitizer } from './shared/logSanitizer.mjs'
 import DesktopLyric from './components/DesktopLyric.vue'
 import './assets/css/common.css'
 import './assets/css/fonts.css'

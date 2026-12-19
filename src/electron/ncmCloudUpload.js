@@ -2,6 +2,8 @@ const fs = require('fs')
 const fsp = fs.promises
 const os = require('os')
 const path = require('path')
+const { setTimeout: delay } = require('node:timers/promises')
+const mm = require('music-metadata')
 
 const apiRoot = path.dirname(require.resolve('@neteasecloudmusicapienhanced/api'))
 const uploadPlugin = require(path.join(apiRoot, 'plugins/songUpload'))
@@ -16,14 +18,11 @@ const {
     sanitizeFilename,
 } = require(path.join(apiRoot, 'util/fileHelper'))
 
-let mm
-
 const CLOUD_INFO_INITIAL_DELAY = 1500
 const CLOUD_UPLOAD_CHECK_RETRY_DELAYS = [2500, 4000, 6000]
 const CLOUD_INFO_RETRY_DELAYS = [2500, 4000, 6000, 10000, 15000]
 const AUDIO_PARSE_FAILED_CODE = 409
-
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+const SANITIZABLE_UPLOAD_EXTS = new Set(['mp3', 'flac'])
 
 function getCheckSongId(response) {
     const songId = String(response?.body?.songId || response?.body?.data?.[0]?.songId || '').trim()
@@ -132,8 +131,7 @@ async function stripHydrogenSourceTags({ tempFilePath, metadata, ext, songName, 
     const normalizedExt = String(ext || '').trim().toLowerCase()
 
     if (normalizedExt === 'mp3') {
-        const { updateFile } = await import('music-metadata')
-        await updateFile(tempFilePath, {
+        await mm.updateFile(tempFilePath, {
             title: songName || undefined,
             artist: artist || undefined,
             album: album || undefined,
@@ -143,14 +141,13 @@ async function stripHydrogenSourceTags({ tempFilePath, metadata, ext, songName, 
     }
 
     if (normalizedExt === 'flac') {
-        const { updateFile } = await import('music-metadata')
         const native = { NCM_ID: null, NETEASE_ID: null, SOURCE_SONG_ID: null, SOURCE: null, COMMENT: 'Hydrogen Music' }
-        const descriptions = (metadata.native.vorbis || []).filter(tag => tag.id === 'DESCRIPTION')
+        const descriptions = (metadata?.native?.vorbis || []).filter(tag => tag.id === 'DESCRIPTION')
         const kept = descriptions.filter(tag => !hasHydrogenMarker(tag.id, tag.value))
         if (kept.length !== descriptions.length) {
             native.DESCRIPTION = kept.length ? kept.map(tag => tag.value) : null
         }
-        await updateFile(tempFilePath, { native })
+        await mm.updateFile(tempFilePath, { native })
         return true
     }
 
@@ -158,7 +155,8 @@ async function stripHydrogenSourceTags({ tempFilePath, metadata, ext, songName, 
 }
 
 async function prepareSongFileForUpload({ songFile, metadata, ext, songName, album, artist }) {
-    if (!hasHydrogenSourceTags(metadata)) {
+    const normalizedExt = String(ext || '').trim().toLowerCase()
+    if (!SANITIZABLE_UPLOAD_EXTS.has(normalizedExt) || !hasHydrogenSourceTags(metadata)) {
         return {
             songFile,
             cleanupPaths: [],
@@ -302,8 +300,6 @@ async function uploadCloudInfoWithRetry(payload, query, request, options = {}) {
 }
 
 module.exports = async (query, request) => {
-    mm = require('music-metadata')
-
     if (!query.songFile) {
         throw {
             status: 500,
@@ -330,9 +326,10 @@ module.exports = async (query, request) => {
     try {
         let metadata = null
         try {
+            const parseOptions = { skipCovers: true, duration: false }
             metadata = originalUseTemp
-                ? await mm.parseFile(originalSongFile.tempFilePath)
-                : await mm.parseBuffer(originalSongFile.data, originalSongFile.mimetype)
+                ? await mm.parseFile(originalSongFile.tempFilePath, parseOptions)
+                : await mm.parseBuffer(originalSongFile.data, originalSongFile.mimetype, parseOptions)
         } catch (error) {
             logger.info('元数据解析错误:', error.message)
         }

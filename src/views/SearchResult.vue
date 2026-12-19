@@ -1,5 +1,5 @@
 <script setup>
-  import { ref, onActivated } from 'vue'
+  import { ref, watch, onActivated } from 'vue'
   import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router';
   import { useOtherStore } from '../store/otherStore';
   import { storeToRefs } from 'pinia';
@@ -9,25 +9,34 @@
   
   const otherStore = useOtherStore()
   const { getSearchInfo } = otherStore
-  const { searchResult } = storeToRefs(otherStore)
+  const { searchResult, searchKeyword } = storeToRefs(otherStore)
   const router = useRouter()
-  const scrollTop = ref(null)
-  const searchScroll = ref()
+  const searchScroll = ref(null)
+  const songsScroll = ref(null)
+  const albumsScroll = ref(null)
+  const scrollAreas = [searchScroll, songsScroll, albumsScroll]
+  let positions = []
+
+  const restoreScroll = () => {
+    scrollAreas.forEach((area, index) => {
+      if (area.value) area.value.scrollTop = positions[index] || 0
+    })
+  }
+  onBeforeRouteLeave(() => {
+    positions = scrollAreas.map(area => area.value?.scrollTop)
+  })
+  onActivated(restoreScroll)
+  watch(searchKeyword, () => {
+    positions = []
+    restoreScroll()
+  })
 
   const routerChange = (operation) => {
     if(operation) router.forward()
     else router.back()
   }
-  onActivated(() => {
-    searchScroll.value.scrollTop = scrollTop.value
-  })
-  onBeforeRouteUpdate((to, from, next) => {
-      getSearchInfo(to.query.keywords)
-      next()
-  })
-  onBeforeRouteLeave((to, from, next) => {
-    scrollTop.value = searchScroll.value.scrollTop
-    next()
+  onBeforeRouteUpdate(to => {
+    void getSearchInfo(to.query.keywords, true)
   })
 </script>
 
@@ -42,13 +51,13 @@
       <div class="search-classify">
         <div class="classify-item">
           <div class="classify-title">歌曲</div>
-          <div class="classify-content">
+          <div class="classify-content" ref="songsScroll">
             <LibrarySongList :songlist="searchResult.searchSongs" type="search"></LibrarySongList>
           </div>
         </div>
         <div class="classify-item">
           <div class="classify-title">专辑</div>
-          <div class="classify-content">
+          <div class="classify-content" ref="albumsScroll">
             <LibraryAlbumList :albumlist="searchResult.searchAlbums" type="search"></LibraryAlbumList>
           </div>
         </div>

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch, onMounted, onUnmounted, nextTick, computed } from 'vue';
+import { ref, watch, onMounted, onBeforeUnmount, nextTick, computed, markRaw } from 'vue';
 import { changeProgress } from '../utils/player/lazy';
 import { getPlaybackSnapshot, PLAYBACK_TICK_FAST_INTERVAL_MS, subscribePlaybackTick } from '../utils/player/playbackTicker';
 import { usePlayerStore } from '../store/playerStore';
@@ -55,7 +55,9 @@ let stopInterludeProgressTicker = null;
 let interludeDeferStartTimer = null;
 let interludeFastCloseResetTimer = null;
 let manualScrollReleaseTimer = null;
+let lyricShowChangeTimer = null;
 let lyricWheelHandler = null;
+let lineEndTimeCache = { lyrics: null, secPerUnit: 0, values: new Map() };
 
 let lyricRevealToken = 0;
 let lyricContentAnimation = null;
@@ -114,10 +116,10 @@ const lineOffsetMenuLabel = computed(() => formatLyricLineOffset(getDisplayedLyr
 const lineOffsetMenuStepText = LYRIC_LINE_OFFSET_STEP_SEC.toFixed(1);
 
 function getCurrentDurationSec() {
-    const songDuration = Math.trunc(Number(currentSong.value?.dt || 0) / 1000);
+    const songDuration = Number(currentSong.value?.dt || 0) / 1000;
     if (songDuration > 0) return songDuration;
 
-    return Math.max(0, Math.floor(Number(totalTime.value) || 0));
+    return Math.max(0, Number(totalTime.value) || 0);
 }
 
 function canAdjustLyricLine(item) {
@@ -316,9 +318,9 @@ function markNoDataLeave() {
 
 function getLyricLineElements() {
     if (lyricScroll.value && typeof lyricScroll.value.querySelectorAll === 'function') {
-        return lyricScroll.value.querySelectorAll('.lyric-line');
+        return markRaw(lyricScroll.value.querySelectorAll('.lyric-line'));
     }
-    return [];
+    return markRaw([]);
 }
 
 function createLyricRevealToken() {
@@ -628,21 +630,6 @@ function enterManualScrollMode() {
     }, MANUAL_SCROLL_IDLE_MS);
 }
 
-const clearLycAnimation = flag => {
-    if (flag) isLyricDelay.value = false;
-    for (let i = 0; i < lyricEle.value.length; i++) {
-        lyricEle.value[i].style.transitionDelay = 0 + 's';
-        // 当启用歌词模糊时，移除内联 filter 以便使用样式表控制
-        if (lyricBlur.value) lyricEle.value[i].firstChild.style.removeProperty('filter');
-    }
-    if (flag) {
-        const forbidDelayTimer = setTimeout(() => {
-            isLyricDelay.value = true;
-            clearTimeout(forbidDelayTimer);
-        }, 500);
-    }
-};
-
 const setDefaultStyle = async () => {
     lycCurrentIndex.value = currentLyricIndex.value >= 0 ? currentLyricIndex.value : -1;
     setInterludeDisplay({ animation: false });
@@ -654,10 +641,11 @@ const setDefaultStyle = async () => {
     syncLyricPosition({ force: true });
 
     if (!lyricShow.value && !widgetState.value) {
-        const changeTimer = setTimeout(() => {
+        lyricShowChangeTimer = clearTimer(lyricShowChangeTimer);
+        lyricShowChangeTimer = setTimeout(() => {
+            lyricShowChangeTimer = null;
             lyricShow.value = true;
             playerChangeSong.value = false;
-            clearTimeout(changeTimer);
         }, 400);
     }
 };
@@ -862,18 +850,29 @@ function estimateLineDurationSec(text) {
     return Math.min(7.0, Math.max(0.8, est));
 }
 
-// 计算“上一句预计结束时间”：行起始 + 估算时长，但不超过下一行起始
+// 计算“上一句预计结束时间”：行起始 + 估算时长，但不超过下一行起始（按行缓存，避免 200ms 节拍反复跑正则）
 function estimateLineEndTimeSec(index, nextIndex) {
-    const cur = lyricsObjArr.value?.[index];
-    const nxt = lyricsObjArr.value?.[nextIndex];
+    const rows = lyricsObjArr.value;
+    const cur = rows?.[index];
+    const nxt = rows?.[nextIndex];
     if (!cur) return NaN;
+
+    if (lineEndTimeCache.lyrics !== rows || lineEndTimeCache.secPerUnit !== songSecPerUnit.value) {
+        lineEndTimeCache = { lyrics: rows, secPerUnit: songSecPerUnit.value, values: new Map() };
+    }
+    const cacheKey = `${index}:${nextIndex}`;
+    if (lineEndTimeCache.values.has(cacheKey)) {
+        return lineEndTimeCache.values.get(cacheKey);
+    }
+
     const lineStart = Number(cur.time);
     if (!Number.isFinite(lineStart)) return NaN;
     const parsedNextStart = Number(nxt?.time);
     const nextStart = Number.isFinite(parsedNextStart) ? parsedNextStart : Infinity;
     const estDur = estimateLineDurationSec(String(cur.lyric || ''));
-    const estEnd = lineStart + estDur;
-    return Math.min(estEnd, nextStart);
+    const estEnd = Math.min(lineStart + estDur, nextStart);
+    lineEndTimeCache.values.set(cacheKey, estEnd);
+    return estEnd;
 }
 
 function getInterludeRemainingSeconds(nextLineTime, currentSeek, estEnd) {
@@ -1203,11 +1202,16 @@ onMounted(() => {
     document.addEventListener('keydown', handleDocumentKeyDown);
 });
 
-onUnmounted(() => {
+onBeforeUnmount(() => {
     invalidateLyricReveal();
     clearInterludeTimers();
     clearInterludeFastCloseResetTimer();
     clearManualScrollReleaseTimer();
+    lyricShowChangeTimer = clearTimer(lyricShowChangeTimer);
+    if (resizeRaf) {
+        cancelAnimationFrame(resizeRaf);
+        resizeRaf = 0;
+    }
     cancelLyricScrollAnimation();
     stopInterludeProgressSync();
     if (lyricWheelHandler && lyricScroll.value) {
@@ -1222,18 +1226,19 @@ onUnmounted(() => {
     }
     document.removeEventListener('mousedown', handleDocumentMouseDown);
     document.removeEventListener('keydown', handleDocumentKeyDown);
+    lyricEle.value = null;
 });
 
-// 启动/停止 200ms 的间奏同步，复用全局播放节拍
-watch([playing, lyricShow], ([p, show]) => {
-    if (p && show) {
+// 启动/停止 200ms 的间奏同步，仅在主歌词区域可见且有时间轴歌词时运行
+watch([playing, showLyricArea, isUntimedLyrics], ([p, show, untimed]) => {
+    if (p && show && !untimed) {
         startInterludeProgressSync();
         handleInterludeOnIndexChange(lycCurrentIndex.value);
     } else {
         stopInterludeProgressSync();
         clearInterludeDeferStartTimer();
         clearInterludeExitStartTimer();
-        if (!show) resetInterludeState();
+        if (!show || untimed) resetInterludeState();
     }
 }, { immediate: true });
 </script>

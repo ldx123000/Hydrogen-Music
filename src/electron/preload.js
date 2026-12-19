@@ -1,263 +1,25 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron')
 const { pathToFileURL } = require('url')
-const TRUSTED_RESOURCE_ERROR_MARKER = '__hydrogenMusicTrustedResourceError'
 
-function subscribeChannel(channel, callback) {
+const TRUSTED_RESOURCE_ERROR_MARKER = '__hydrogenMusicTrustedResourceError'
+const IS_LINUX = process.platform === 'linux'
+const IS_MAC = process.platform === 'darwin'
+
+const send = (channel) => (...args) => ipcRenderer.send(channel, ...args)
+const invoke = (channel) => (...args) => ipcRenderer.invoke(channel, ...args)
+
+function on(channel, callback) {
     if (typeof callback !== 'function') return () => {}
     ipcRenderer.on(channel, callback)
-    return () => {
-        ipcRenderer.removeListener(channel, callback)
-    }
+    return () => ipcRenderer.removeListener(channel, callback)
 }
 
-function windowMin() {
-    ipcRenderer.send('window-min')
-}
-function windowMax() {
-    ipcRenderer.send('window-max')
-}
-function windowClose() {
-    ipcRenderer.send('window-close')
-}
-function onWindowVisibilityChange(callback) {
-    const unsubscribe = subscribeChannel('window-visibility-changed', (_event, visible) => callback(visible))
-    ipcRenderer.send('request-window-visibility')
-    return unsubscribe
-}
-function getWindowMaximizedState() {
-    return ipcRenderer.invoke('window-is-maximized')
-}
-function onWindowMaximizedChange(callback) {
-    const listener = (_event, isMaximized) => callback?.(Boolean(isMaximized))
-    ipcRenderer.on('window-maximized-changed', listener)
-    return () => {
-        ipcRenderer.removeListener('window-maximized-changed', listener)
+function onPayload(channel, transform) {
+    return (callback) => {
+        if (typeof callback !== 'function') return () => {}
+        const listener = (_event, ...args) => callback(...(transform ? transform(...args) : args))
+        return on(channel, listener)
     }
-}
-function toRegister(url) {
-    ipcRenderer.send('to-register', url)
-}
-function beforeQuit(callback) {
-    return subscribeChannel('player-save', callback)
-}
-function exitApp(playlist) {
-    ipcRenderer.send('exit-app', playlist)
-}
-function download(url) {
-    ipcRenderer.send('download', url)
-}
-function downloadNext(callback) {
-    return subscribeChannel('download-next', callback)
-}
-function downloadProgress(callback) {
-    return subscribeChannel('download-progress', callback)
-}
-function downloadError(callback) {
-    const listener = (_event, code) => callback?.(code)
-    return subscribeChannel('download-error', listener)
-}
-function downloadPause(close) {
-    ipcRenderer.send('download-pause', close)
-}
-function downloadResume() {
-    ipcRenderer.send('download-resume')
-}
-function downloadCancel() {
-    ipcRenderer.send('download-cancel')
-}
-function lyricControl(callback) {
-    return subscribeChannel('lyric-control', callback)
-}
-function scanLocalMusic(type) {
-    ipcRenderer.send('scan-local-music', type)
-}
-function localMusicFiles(callback) {
-    return subscribeChannel('local-music-files', callback)
-}
-function localMusicCount(callback) {
-    return subscribeChannel('local-music-count', callback)
-}
-function playOrPauseMusic(callback) {
-    return subscribeChannel('music-playing-control', callback)
-}
-function playOrPauseMusicCheck(playing) {
-    ipcRenderer.send('music-playing-check', playing)
-}
-function lastOrNextMusic(callback) {
-    return subscribeChannel('music-song-control', callback)
-}
-function changeMusicPlaymode(callback) {
-    return subscribeChannel('music-playmode-control', callback)
-}
-function changeTrayMusicPlaymode(mode) {
-    ipcRenderer.send('music-playmode-tray-change', mode)
-}
-function volumeUp(callback) {
-    return subscribeChannel('music-volume-up', callback)
-}
-function volumeDown(callback) {
-    return subscribeChannel('music-volume-down', callback)
-}
-function musicProcessControl(callback) {
-    return subscribeChannel('music-process-control', callback)
-}
-function hidePlayer(callback) {
-    return subscribeChannel('hide-player', callback)
-}
-function setSettings(settings) {
-    ipcRenderer.send('set-settings', settings)
-}
-function setRememberWindowSize(enabled) {
-    return ipcRenderer.invoke('set-remember-window-size', enabled)
-}
-function clearLocalMusicData(type) {
-    ipcRenderer.send('clear-local-music-data', type)
-}
-function registerShortcuts() {
-    ipcRenderer.send('register-shortcuts')
-}
-function unregisterShortcuts() {
-    ipcRenderer.send('unregister-shortcuts')
-}
-function openLocalFolder(path) {
-    ipcRenderer.send('open-local-folder', path)
-}
-function saveLastPlaylist(playlist) {
-    ipcRenderer.send('save-last-playlist', playlist)
-}
-function saveLastPlaybackProgress(progressState) {
-    ipcRenderer.send('save-last-playback-progress', progressState)
-}
-function downloadVideoProgress(callback) {
-    return subscribeChannel('download-video-progress', callback)
-}
-function cancelDownloadMusicVideo() {
-    ipcRenderer.send('cancel-download-music-video')
-}
-function copyTxt(txt) {
-    ipcRenderer.send('copy-txt', txt)
-}
-function checkUpdate(callback) {
-    const listener = (_event, version) => callback?.(version)
-    return subscribeChannel('check-update', listener)
-}
-function manualUpdateAvailable(callback) {
-    const listener = (_event, version, url) => callback?.(version, url)
-    return subscribeChannel('manual-update-available', listener)
-}
-function updateNotAvailable(callback) {
-    const listener = (_event, infoOrVersion) => callback?.(infoOrVersion)
-    return subscribeChannel('update-not-available', listener)
-}
-function updateDownloadProgress(callback) {
-    const listener = (_event, percent) => callback?.(percent)
-    return subscribeChannel('update-download-progress', listener)
-}
-function updateDownloaded(callback) {
-    const listener = (_event, version) => callback?.(version)
-    return subscribeChannel('update-downloaded', listener)
-}
-function updateError(callback) {
-    const listener = (_event, message) => callback?.(message)
-    return subscribeChannel('update-error', listener)
-}
-function checkForUpdate() {
-    ipcRenderer.send('check-for-update')
-}
-function whenNcmApiReady() {
-    return ipcRenderer.invoke('ncm-api-ready-state')
-}
-function requestNcmApi(request) {
-    return ipcRenderer.invoke('ncm-api-request', request)
-}
-function submitNcmClientLog(request) {
-    return ipcRenderer.invoke('ncm-client-log-submit', request)
-}
-function requestTrustedResource(request) {
-    return ipcRenderer.invoke('trusted-resource-request', request).then((response) => {
-        if (response && typeof response === 'object' && response[TRUSTED_RESOURCE_ERROR_MARKER]) {
-            const error = new Error(response.message || 'trusted-resource-request-failed')
-            if (response.code) error.code = response.code
-            if (response.status) error.status = response.status
-            if (response.statusText) error.statusText = response.statusText
-            throw error
-        }
-        return response
-    })
-}
-function requestAudioArrayBuffer(request) {
-    return ipcRenderer.invoke('audio-buffer-request', request)
-}
-function getRemoteAudioMetadata(request) {
-    return ipcRenderer.invoke('remote-audio-metadata', request)
-}
-function readLocalAudioBuffer(filePath) {
-    return ipcRenderer.invoke('read-local-audio-buffer', filePath)
-}
-function getHifiOutputState(config) {
-    return ipcRenderer.invoke('hifi-output:get-state', config)
-}
-function selectHifiOutputMpv() {
-    return ipcRenderer.invoke('hifi-output:select-mpv')
-}
-function listHifiOutputDevices(config) {
-    return ipcRenderer.invoke('hifi-output:list-devices', config)
-}
-function startHifiOutput(request) {
-    return ipcRenderer.invoke('hifi-output:start', request)
-}
-function setHifiOutputPaused(sessionId, paused) {
-    return ipcRenderer.invoke('hifi-output:set-paused', { sessionId, paused })
-}
-function seekHifiOutput(sessionId, position) {
-    return ipcRenderer.invoke('hifi-output:seek', { sessionId, position })
-}
-function setHifiOutputVolume(sessionId, volume) {
-    return ipcRenderer.invoke('hifi-output:set-volume', { sessionId, volume })
-}
-function setHifiOutputLoop(sessionId, loop) {
-    return ipcRenderer.invoke('hifi-output:set-loop', { sessionId, loop })
-}
-function stopHifiOutput(sessionId) {
-    return ipcRenderer.invoke('hifi-output:stop', { sessionId })
-}
-function onHifiOutputEvent(callback) {
-    const listener = (_event, payload) => callback?.(payload)
-    return subscribeChannel('hifi-output:event', listener)
-}
-function clearNcmApiCookies() {
-    return ipcRenderer.invoke('ncm-api-cookie-clear')
-}
-function downloadUpdate() {
-    ipcRenderer.send('download-update')
-}
-function installUpdate() {
-    ipcRenderer.send('install-update')
-}
-function cancelUpdate() {
-    ipcRenderer.send('cancel-update')
-}
-function setWindowTile(title) {
-    ipcRenderer.send('set-window-title', title)
-}
-function updatePlaylistStatus(status) {
-    ipcRenderer.send('music-playlist-status', status)
-}
-function updateDockMenu(songInfo) {
-    try {
-        // 仅在 macOS 下转发，其他平台直接忽略，避免误触发
-        if (process.platform !== 'darwin') return
-        ipcRenderer.send('update-dock-menu', songInfo)
-    } catch (e) {
-        // ignore
-    }
-}
-function sendMetaData(metadata) {
-  ipcRenderer.send('metadata', metadata);
-}
-
-function sendPlayerCurrentTrackTime(t) {
-  ipcRenderer.send("playerCurrentTrackTime", t)
 }
 
 function toFileUrl(filePathOrUrl) {
@@ -270,170 +32,173 @@ function toFileUrl(filePathOrUrl) {
     } catch (_) {}
 
     const normalized = value.replace(/\\/g, '/')
-    // If it already looks like a URL (http/https/etc.), return as-is
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) return normalized
-
-    // Windows drive letter paths need a leading slash in file URLs: /C:/...
     const withLeadingSlash = /^[a-zA-Z]:\//.test(normalized) ? `/${normalized}` : normalized
-
-    // encodeURI won't encode '#' and '?', which break URLs (fragment/query), so patch them manually
     const encoded = encodeURI(withLeadingSlash).replace(/#/g, '%23').replace(/\?/g, '%3F')
     return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`
 }
 
+function requestTrustedResource(request) {
+    return ipcRenderer.invoke('trusted-resource-request', request).then((response) => {
+        if (response && typeof response === 'object' && response[TRUSTED_RESOURCE_ERROR_MARKER]) {
+            const error = new Error(response.message || 'trusted-resource-request-failed')
+            if (response.code) error.code = response.code
+            if (response.status) error.status = response.status
+            if (response.statusText) error.statusText = response.statusText
+            throw error
+        }
+        return response
+    })
+}
 
 contextBridge.exposeInMainWorld('windowApi', {
-    windowMin,
-    windowMax,
-    windowClose,
-    getWindowMaximizedState,
-    onWindowMaximizedChange,
-    onWindowVisibilityChange,
-    toRegister,
-    beforeQuit,
-    exitApp,
-    download,
-    downloadNext,
-    downloadProgress,
-    downloadError,
-    downloadPause,
-    downloadResume,
-    downloadCancel,
-    lyricControl,
-    scanLocalMusic,
-    localMusicFiles,
-    localMusicCount,
-    getLocalMusicImage: (filePath) => ipcRenderer.invoke('get-image-base64', filePath),
-    getPathForFile: (file) => {
-        try {
-            if (webUtils && typeof webUtils.getPathForFile === 'function') return webUtils.getPathForFile(file)
-        } catch (_) {}
-        return file && typeof file.path === 'string' ? file.path : ''
+    windowMin: send('window-min'),
+    windowMax: send('window-max'),
+    windowClose: send('window-close'),
+    getWindowMaximizedState: invoke('window-is-maximized'),
+    onWindowMaximizedChange: onPayload('window-maximized-changed', isMaximized => [Boolean(isMaximized)]),
+    onWindowVisibilityChange(callback) {
+        if (typeof callback !== 'function') return () => {}
+        const unsubscribe = on('window-visibility-changed', (_event, visible) => callback(visible))
+        ipcRenderer.send('request-window-visibility')
+        return unsubscribe
     },
-    getAudioCoverFromBuffer: (buffer, mimeType) => ipcRenderer.invoke('get-audio-cover-base64-buffer', buffer, mimeType),
+    toRegister: send('to-register'),
+    beforeQuit: cb => on('player-save', cb),
+    exitApp: send('exit-app'),
+    download: send('download'),
+    downloadNext: cb => on('download-next', cb),
+    downloadProgress: cb => on('download-progress', cb),
+    downloadError: onPayload('download-error'),
+    downloadPause: send('download-pause'),
+    downloadResume: send('download-resume'),
+    downloadCancel: send('download-cancel'),
+    scanLocalMusic: send('scan-local-music'),
+    localMusicFiles: cb => on('local-music-files', cb),
+    localMusicCount: cb => on('local-music-count', cb),
+    getLocalMusicImage: invoke('get-image-base64'),
+    getPathForFile(file) {
+        try {
+            return webUtils?.getPathForFile?.(file) || ''
+        } catch (_) {
+            return ''
+        }
+    },
+    getAudioCoverFromBuffer: invoke('get-audio-cover-base64-buffer'),
     toFileUrl,
-    playOrPauseMusic,
-    playOrPauseMusicCheck,
-    lastOrNextMusic,
-    changeMusicPlaymode,
-    changeTrayMusicPlaymode,
-    volumeUp,
-    volumeDown,
-    musicProcessControl,
-    hidePlayer,
-    setSettings,
-    setRememberWindowSize,
-    getSettings: () => ipcRenderer.invoke('get-settings'),
-    getSystemFonts: () => ipcRenderer.invoke('system-fonts:list'),
-    openDirectory: () => ipcRenderer.invoke('dialog:openFile'),
-    openFile: () => ipcRenderer.invoke('dialog:openFile'),
-    clearLocalMusicData,
-    registerShortcuts,
-    unregisterShortcuts,
-    getLastPlaylist: () => ipcRenderer.invoke('get-last-playlist'),
-    openLocalFolder,
-    saveLastPlaylist,
-    saveLastPlaybackProgress,
-    getBiliVideo: (request) => ipcRenderer.invoke('get-bili-video', request),
-    downloadVideoProgress,
-    cancelDownloadMusicVideo,
-    musicVideoIsExists: (obj) => ipcRenderer.invoke('music-video-isexists', obj),
-    clearUnusedVideo: (state) => ipcRenderer.invoke('clear-unused-video', state),
-    deleteMusicVideo: (id) => ipcRenderer.invoke('delete-music-video', id),
-    getLocalSongAssets: filePath => ipcRenderer.invoke('get-local-song-assets', filePath),
-    copyTxt,
-    checkUpdate,
-    manualUpdateAvailable,
-    updateNotAvailable,
-    updateDownloadProgress,
-    updateDownloaded,
-    updateError,
-    checkForUpdate,
-    whenNcmApiReady,
-    requestNcmApi,
-    submitNcmClientLog,
+    playOrPauseMusic: cb => on('music-playing-control', cb),
+    playOrPauseMusicCheck: send('music-playing-check'),
+    lastOrNextMusic: cb => on('music-song-control', cb),
+    changeMusicPlaymode: cb => on('music-playmode-control', cb),
+    changeTrayMusicPlaymode: send('music-playmode-tray-change'),
+    volumeUp: cb => on('music-volume-up', cb),
+    volumeDown: cb => on('music-volume-down', cb),
+    musicProcessControl: cb => on('music-process-control', cb),
+    hidePlayer: cb => on('hide-player', cb),
+    setSettings: invoke('set-settings'),
+    setRememberWindowSize: invoke('set-remember-window-size'),
+    getSettings: invoke('get-settings'),
+    getSystemFonts: invoke('system-fonts:list'),
+    openFile: invoke('dialog:openFile'),
+    clearLocalMusicData: send('clear-local-music-data'),
+    registerShortcuts: send('register-shortcuts'),
+    unregisterShortcuts: send('unregister-shortcuts'),
+    getLastPlaylist: invoke('get-last-playlist'),
+    openLocalFolder: send('open-local-folder'),
+    saveLastPlaylist: send('save-last-playlist'),
+    saveLastPlaybackProgress: send('save-last-playback-progress'),
+    getBiliVideo: invoke('get-bili-video'),
+    downloadVideoProgress: cb => on('download-video-progress', cb),
+    cancelDownloadMusicVideo: send('cancel-download-music-video'),
+    musicVideoIsExists: invoke('music-video-isexists'),
+    clearUnusedVideo: invoke('clear-unused-video'),
+    deleteMusicVideo: invoke('delete-music-video'),
+    getLocalSongAssets: invoke('get-local-song-assets'),
+    copyTxt: send('copy-txt'),
+    checkUpdate: onPayload('check-update'),
+    manualUpdateAvailable: onPayload('manual-update-available'),
+    updateNotAvailable: onPayload('update-not-available'),
+    updateDownloadProgress: onPayload('update-download-progress'),
+    updateDownloaded: onPayload('update-downloaded'),
+    updateError: onPayload('update-error'),
+    checkForUpdate: send('check-for-update'),
+    whenNcmApiReady: invoke('ncm-api-ready-state'),
+    requestNcmApi: invoke('ncm-api-request'),
+    submitNcmClientLog: invoke('ncm-client-log-submit'),
     requestTrustedResource,
-    requestAudioArrayBuffer,
-    getRemoteAudioMetadata,
-    readLocalAudioBuffer,
-    getHifiOutputState,
-    selectHifiOutputMpv,
-    listHifiOutputDevices,
-    startHifiOutput,
-    setHifiOutputPaused,
-    seekHifiOutput,
-    setHifiOutputVolume,
-    setHifiOutputLoop,
-    stopHifiOutput,
-    onHifiOutputEvent,
-    clearNcmApiCookies,
-    downloadUpdate,
-    installUpdate,
-    cancelUpdate,
-    setWindowTile,
-    updatePlaylistStatus,
-    updateDockMenu,
+    requestAudioArrayBuffer: invoke('audio-buffer-request'),
+    getRemoteAudioMetadata: invoke('remote-audio-metadata'),
+    readLocalAudioBuffer: invoke('read-local-audio-buffer'),
+    getHifiOutputState: invoke('hifi-output:get-state'),
+    selectHifiOutputMpv: invoke('hifi-output:select-mpv'),
+    listHifiOutputDevices: invoke('hifi-output:list-devices'),
+    startHifiOutput: invoke('hifi-output:start'),
+    setHifiOutputPaused: (sessionId, paused) => ipcRenderer.invoke('hifi-output:set-paused', { sessionId, paused }),
+    seekHifiOutput: (sessionId, position) => ipcRenderer.invoke('hifi-output:seek', { sessionId, position }),
+    setHifiOutputVolume: (sessionId, volume) => ipcRenderer.invoke('hifi-output:set-volume', { sessionId, volume }),
+    setHifiOutputLoop: (sessionId, loop) => ipcRenderer.invoke('hifi-output:set-loop', { sessionId, loop }),
+    stopHifiOutput: (sessionId) => ipcRenderer.invoke('hifi-output:stop', { sessionId }),
+    onHifiOutputEvent: onPayload('hifi-output:event'),
+    clearNcmApiCookies: invoke('ncm-api-cookie-clear'),
+    downloadUpdate: send('download-update'),
+    installUpdate: send('install-update'),
+    cancelUpdate: send('cancel-update'),
+    setWindowTile: send('set-window-title'),
+    updatePlaylistStatus: send('music-playlist-status'),
+    updateDockMenu(songInfo) {
+        if (!IS_MAC) return
+        try { ipcRenderer.send('update-dock-menu', songInfo) } catch (_) {}
+    },
 })
 
-// 新的API用于处理登录功能和桌面歌词
+// 桌面歌词窗口控制与数据同步 API
 contextBridge.exposeInMainWorld('electronAPI', {
-    // 桌面歌词相关API
-    createLyricWindow: () => ipcRenderer.invoke('create-lyric-window'),
-    closeLyricWindow: () => ipcRenderer.invoke('close-lyric-window'),
-    setLyricWindowMovable: (movable) => ipcRenderer.invoke('set-lyric-window-movable', movable),
-    onLyricUpdate: (callback) => subscribeChannel('lyric-update', callback),
-    requestLyricData: () => ipcRenderer.send('request-lyric-data'),
-    updateLyricData: (data) => ipcRenderer.send('update-lyric-data', data),
-    getCurrentLyricData: (callback) => subscribeChannel('get-current-lyric-data', callback),
-    sendCurrentLyricData: (data) => ipcRenderer.send('current-lyric-data', data),
-    isLyricWindowVisible: () => ipcRenderer.invoke('is-lyric-window-visible'),
+    createLyricWindow: invoke('create-lyric-window'),
+    closeLyricWindow: invoke('close-lyric-window'),
+    setLyricWindowMovable: invoke('set-lyric-window-movable'),
+    onLyricUpdate: cb => on('lyric-update', cb),
+    requestLyricData: send('request-lyric-data'),
+    updateLyricData: send('update-lyric-data'),
+    getCurrentLyricData: cb => on('get-current-lyric-data', cb),
+    isLyricWindowVisible: invoke('is-lyric-window-visible'),
     resizeWindow: (width, height) => ipcRenderer.invoke('resize-lyric-window', { width, height }),
-    notifyLyricWindowClosed: () => ipcRenderer.send('lyric-window-closed'),
-    onDesktopLyricClosed: (callback) => subscribeChannel('desktop-lyric-closed', callback),
-    // 拖拽相关：获取与移动桌面歌词窗口
-    getLyricWindowBounds: () => ipcRenderer.invoke('get-lyric-window-bounds'),
-    moveLyricWindow: (x, y) => ipcRenderer.send('move-lyric-window', { x, y }),
-    moveLyricWindowBy: (dx, dy) => ipcRenderer.send('move-lyric-window-by', { dx, dy }),
+    notifyLyricWindowClosed: send('lyric-window-closed'),
+    onDesktopLyricClosed: cb => on('desktop-lyric-closed', cb),
+    getLyricWindowBounds: invoke('get-lyric-window-bounds'),
     setLyricWindowResizable: (resizable) => ipcRenderer.send('set-lyric-window-resizable', { resizable }),
-    moveLyricWindowTo: (x, y, width, height) => ipcRenderer.send('move-lyric-window-to', { x, y, width, height }),
-    getLyricWindowMinMax: () => ipcRenderer.invoke('get-lyric-window-min-max'),
-    setLyricWindowMinMax: (minWidth, minHeight, maxWidth, maxHeight) => ipcRenderer.send('set-lyric-window-min-max', { minWidth, minHeight, maxWidth, maxHeight }),
-    setLyricWindowAspectRatio: (aspectRatio) => ipcRenderer.send('set-lyric-window-aspect-ratio', { aspectRatio }),
-    getLyricWindowContentBounds: () => ipcRenderer.invoke('get-lyric-window-content-bounds'),
-    moveLyricWindowContentTo: (x, y, width, height) => ipcRenderer.send('move-lyric-window-content-to', { x, y, width, height }),
+    getLyricWindowMinMax: invoke('get-lyric-window-min-max'),
+    setLyricWindowMinMax: (minWidth, minHeight, maxWidth, maxHeight) => (
+        ipcRenderer.send('set-lyric-window-min-max', { minWidth, minHeight, maxWidth, maxHeight })
+    ),
+    getLyricWindowContentBounds: invoke('get-lyric-window-content-bounds'),
+    moveLyricWindowContentTo: (x, y, width, height) => (
+        ipcRenderer.send('move-lyric-window-content-to', { x, y, width, height })
+    ),
 })
+
+// Linux MPRIS 媒体控制桥接（非 Linux 端静默跳过 IPC 序列化）
+const linuxSend = (channel) => (...args) => {
+    if (IS_LINUX) ipcRenderer.send(channel, ...args)
+}
+const linuxOn = (channel, callback) => (IS_LINUX ? on(channel, callback) : () => {})
+const linuxOnPayload = (channel) => (callback) => (IS_LINUX ? onPayload(channel)(callback) : () => {})
 
 contextBridge.exposeInMainWorld('playerApi', {
-  // 切换循环模式
-  switchRepeatMode: (mode) => ipcRenderer.send('switchRepeatMode', mode), // mode: 'off' | 'one' | 'on'
+    switchRepeatMode: linuxSend('switchRepeatMode'),
+    switchShuffle: linuxSend('switchShuffle'),
+    sendMetaData: linuxSend('metadata'),
+    sendPlayerCurrentTrackTime: linuxSend('playerCurrentTrackTime'),
+    onSetPosition: linuxOnPayload('setPosition'),
+    onNext: cb => linuxOn('next', cb),
+    onPrevious: cb => linuxOn('previous', cb),
+    onPlayM: cb => linuxOn('play', cb),
+    onPlayPause: cb => linuxOn('playpause', cb),
+    onPauseM: cb => linuxOn('pause', cb),
+    onRepeat: cb => linuxOn('repeat', cb),
+    onShuffle: cb => linuxOn('shuffle', cb),
+    setVolume: linuxSend('setVolume'),
+    onVolumeChanged: linuxOnPayload('volume_changed'),
+})
 
-  // 切换随机播放
-  switchShuffle: (shuffle) => ipcRenderer.send('switchShuffle', shuffle), // shuffle: true/false
-  sendMetaData,
-  sendPlayerCurrentTrackTime,
-  onSetPosition: (callback) => {
-    const listener = (_, positionUs) => {
-      callback(positionUs)
-    }
-    return subscribeChannel('setPosition', listener)
-  },
-  onNext: (callback) => subscribeChannel('next', callback),
-  onPrevious: (callback) => subscribeChannel('previous', callback),
-  onPlayM: (callback) => subscribeChannel('play', callback),
-  onPlayPause: (callback) => subscribeChannel('playpause', callback),
-  onPauseM: (callback) => subscribeChannel('pause', callback),
-  onRepeat: (callback) => subscribeChannel('repeat', callback),
-  onShuffle: (callback) => subscribeChannel('shuffle', callback),
-  setVolume: (volume) => ipcRenderer.send('setVolume', volume),
-  onVolumeChanged: (callback) => {
-    const listener = (_, volume) => {
-      callback(volume)
-    }
-    return subscribeChannel('volume_changed', listener)
-  },
-});
-
-// 这里安全地暴露必要的接口
 contextBridge.exposeInMainWorld('process', {
-  platform: process.platform,
+    platform: process.platform,
 })

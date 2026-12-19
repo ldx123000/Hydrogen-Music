@@ -43,7 +43,7 @@
   </div>
 </template>
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onDeactivated, onMounted, onUnmounted, ref } from "vue";
 import { absolutePosition } from "../utils/domHandler";
 
 const props = defineProps({
@@ -131,6 +131,7 @@ const changeOption = (e) => {
 const isLongLabel = label => label?.length >= 20
 
 function positionOverlay() {
+  if (!overlay.value || !select.value) return;
   absolutePosition(overlay.value, select.value)
 }
 
@@ -153,6 +154,9 @@ onMounted(() => {
 });
 onUnmounted(() => {
   window.removeEventListener("click", clickOutside);
+});
+onDeactivated(() => {
+  option.value = false;
 });
 
 const changeOptionsVisible = () => {

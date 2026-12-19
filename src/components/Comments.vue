@@ -2,6 +2,7 @@
 import CommentText from './CommentText.vue'
 import { useCommentsPanel } from '../composables/useCommentsPanel'
 
+const props = defineProps({ target: { type: Object, required: true } })
 const emit = defineEmits(['total-change'])
 
 const {
@@ -22,8 +23,7 @@ const {
     getCommentReplyCount,
     getFloorState,
     toggleFloorReplies,
-    loadMoreFloorReplies,
-    retryFloorReplies,
+    loadFloorReplies,
     submitComment,
     toggleLikeComment,
     toggleReply,
@@ -31,7 +31,7 @@ const {
     handleCopySuccess,
     handleCopyError,
     formatTime,
-} = useCommentsPanel({ emit })
+} = useCommentsPanel({ emit, target: props.target })
 </script>
 
 <template>
@@ -130,7 +130,7 @@ const {
                                 <span class="control-text">{{ comment.likedCount > 0 ? comment.likedCount : 'LIKE' }}</span>
                             </div>
 
-                            <div class="control-item reply-control" @click="toggleReply(comment)">
+                            <div class="control-item reply-control" @click="toggleReply(comment, 'hot')">
                                 <div class="control-icon">
                                     <svg viewBox="47 4 973 973" width="14" height="14">
                                         <path
@@ -180,7 +180,7 @@ const {
                                                     <span class="floor-control-text">{{ (Number(reply.likedCount) || 0) > 0 ? reply.likedCount : 'LIKE' }}</span>
                                                 </div>
 
-                                                <div class="floor-control-item floor-reply" @click="toggleReply(reply, comment.commentId)">
+                                                <div class="floor-control-item floor-reply" @click="toggleReply(reply, 'hot', comment.commentId)">
                                                     <div class="floor-control-icon">
                                                         <svg viewBox="47 4 973 973" width="10" height="10">
                                                             <path
@@ -195,13 +195,13 @@ const {
                                     </div>
                                 </div>
 
-                                <div class="floor-status floor-error" v-if="getFloorState(comment)?.error" @click="retryFloorReplies(comment)">
+                                <div class="floor-status floor-error" v-if="getFloorState(comment)?.error" @click="loadFloorReplies(comment)">
                                     {{ getFloorState(comment).error }}
                                 </div>
 
                                 <div class="floor-status floor-empty" v-else-if="!getFloorState(comment)?.loading && (getFloorState(comment)?.items || []).length === 0">暂无回复</div>
 
-                                <button class="floor-more" type="button" v-if="getFloorState(comment)?.hasMore" :disabled="getFloorState(comment)?.loading" @click="loadMoreFloorReplies(comment)">
+                                <button class="floor-more" type="button" v-if="getFloorState(comment)?.hasMore && !getFloorState(comment)?.error" :disabled="getFloorState(comment)?.loading" @click="loadFloorReplies(comment)">
                                     {{ getFloorState(comment)?.loading ? '加载中...' : '展开更多回复' }}
                                 </button>
 
@@ -210,7 +210,7 @@ const {
                         </div>
 
                         <!-- 内联回复框 -->
-                        <div class="inline-reply-box" v-if="isInlineReplyVisible(comment)">
+                        <div class="inline-reply-box" v-if="isInlineReplyVisible(comment, 'hot')">
                             <div class="reply-frame">
                                 <div class="frame-corner frame-tl"></div>
                                 <div class="frame-corner frame-tr"></div>
@@ -291,7 +291,7 @@ const {
                                 <span class="control-text">{{ comment.likedCount > 0 ? comment.likedCount : 'LIKE' }}</span>
                             </div>
 
-                            <div class="control-item reply-control" @click="toggleReply(comment)">
+                            <div class="control-item reply-control" @click="toggleReply(comment, 'latest')">
                                 <div class="control-icon">
                                     <svg viewBox="47 4 973 973" width="14" height="14">
                                         <path
@@ -341,7 +341,7 @@ const {
                                                     <span class="floor-control-text">{{ (Number(reply.likedCount) || 0) > 0 ? reply.likedCount : 'LIKE' }}</span>
                                                 </div>
 
-                                                <div class="floor-control-item floor-reply" @click="toggleReply(reply, comment.commentId)">
+                                                <div class="floor-control-item floor-reply" @click="toggleReply(reply, 'latest', comment.commentId)">
                                                     <div class="floor-control-icon">
                                                         <svg viewBox="47 4 973 973" width="10" height="10">
                                                             <path
@@ -356,13 +356,13 @@ const {
                                     </div>
                                 </div>
 
-                                <div class="floor-status floor-error" v-if="getFloorState(comment)?.error" @click="retryFloorReplies(comment)">
+                                <div class="floor-status floor-error" v-if="getFloorState(comment)?.error" @click="loadFloorReplies(comment)">
                                     {{ getFloorState(comment).error }}
                                 </div>
 
                                 <div class="floor-status floor-empty" v-else-if="!getFloorState(comment)?.loading && (getFloorState(comment)?.items || []).length === 0">暂无回复</div>
 
-                                <button class="floor-more" type="button" v-if="getFloorState(comment)?.hasMore" :disabled="getFloorState(comment)?.loading" @click="loadMoreFloorReplies(comment)">
+                                <button class="floor-more" type="button" v-if="getFloorState(comment)?.hasMore && !getFloorState(comment)?.error" :disabled="getFloorState(comment)?.loading" @click="loadFloorReplies(comment)">
                                     {{ getFloorState(comment)?.loading ? '加载中...' : '展开更多回复' }}
                                 </button>
 
@@ -371,7 +371,7 @@ const {
                         </div>
 
                         <!-- 内联回复框 -->
-                        <div class="inline-reply-box" v-if="isInlineReplyVisible(comment)">
+                        <div class="inline-reply-box" v-if="isInlineReplyVisible(comment, 'latest')">
                             <div class="reply-frame">
                                 <div class="frame-corner frame-tl"></div>
                                 <div class="frame-corner frame-tr"></div>

@@ -1,3 +1,5 @@
+import { normalizeLocalHifiOutputMode } from '../shared/settingsSchema.js'
+
 const HIFI_OUTPUT_EXCLUSIVE_OPT_IN_KEY = 'hydrogen-music:hifi-output-exclusive-opt-in-v1'
 
 function hasExclusiveOptIn() {
@@ -17,17 +19,12 @@ function setExclusiveOptIn(enabled) {
     } catch (_) {}
 }
 
-function normalizeHifiOutputMode(mode) {
-    if (mode === 'exclusive' || mode === 'wasapi-exclusive') return 'exclusive'
-    return 'shared'
-}
-
 export function resolveInitialHifiOutputMode(mode) {
-    const normalizedMode = normalizeHifiOutputMode(mode)
+    const normalizedMode = normalizeLocalHifiOutputMode(mode)
     if (normalizedMode !== 'exclusive') return 'shared'
     return hasExclusiveOptIn() ? 'exclusive' : 'shared'
 }
 
 export function markHifiOutputModeConfigured(mode) {
-    setExclusiveOptIn(normalizeHifiOutputMode(mode) === 'exclusive')
+    setExclusiveOptIn(normalizeLocalHifiOutputMode(mode) === 'exclusive')
 }

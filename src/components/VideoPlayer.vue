@@ -1,14 +1,26 @@
 <script setup>
-  import { ref, onMounted } from 'vue'
+  import { markRaw, onMounted, onBeforeUnmount } from 'vue'
   import Plyr from 'plyr'
+  import plyrIcons from '../../node_modules/plyr/dist/plyr.svg?raw'
+  import blankVideo from '../assets/blank.webm'
   import '../assets/css/plyr.css'
   import { useOtherStore } from '../store/otherStore';
   import { storeToRefs } from 'pinia';
 
   const otherStore = useOtherStore()
   const { videoPlayerShow, player, videoIsBlur, currentVideoId, videoIsFull } = storeToRefs(otherStore)
+  const destroyPlayer = () => {
+    const instance = player.value
+    player.value = null
+    try {
+      instance?.destroy?.()
+    } catch (_) {}
+  }
   onMounted(() => {
-    let config = {
+    const config = {
+      loadSprite: false,
+      iconUrl: '',
+      blankVideo,
       settings: ['captions', 'quality', 'speed', 'loop'],
       autoplay: false,
       quality: {
@@ -16,20 +28,27 @@
         options: [1080, 720, 480, 240],
       },
     };
-    player.value = new Plyr('#player', config)
+    player.value = markRaw(new Plyr('#player', config))
+  })
+  onBeforeUnmount(() => {
+    otherStore.cancelMvRequest()
+    destroyPlayer()
   })
   const videoFull = () => {
     videoIsFull.value = !videoIsFull.value
   }
   const close = () => {
+    otherStore.cancelMvRequest()
     videoPlayerShow.value = false
-    player.value = null
+    destroyPlayer()
     currentVideoId.value = null
   }
 </script>
 
 <template>
   <div id="videoPlayer" class="video-player" :class="{'video-player-blur': videoIsBlur, 'video-player-full': videoIsFull}">
+    <!-- Plyr 的内置图标随应用打包，离线时也能显示。 -->
+    <div hidden v-html="plyrIcons"></div>
     <div class="player-container">
       <video id="player" class="plyr" playsinline controls></video>
     </div>

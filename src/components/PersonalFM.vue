@@ -83,7 +83,7 @@
                                     @click="handleCoverSlotClick(item)"
                                 >
                                     <template v-if="item.song && !item.isPlaceholder">
-                                        <img :src="getFmSongCover(item.song) || '/src/assets/default-cover.png'" :alt="item.song.name || 'FM Cover'" />
+                                        <img :src="getFmSongCover(item.song) || defaultLocalCover" :alt="item.song.name || 'FM Cover'" />
                                         <div v-if="item.role === 'center'" class="fm-play-overlay">
                                             <svg v-if="!isPlaying" width="40" height="40" viewBox="5.1 3.6 16.8 16.8" fill="currentColor">
                                                 <path d="M8 5v14l11-7z" />
@@ -188,6 +188,7 @@ import { getSongDisplayName } from '../utils/songName'
 import { getPrefetchedSongAssets, hydrateRemoteSongMetadata, prefetchSongAssetList } from '../utils/player/assetPrefetch'
 import { createEmptyLyric } from '../utils/player/lyricPayload'
 import { getSongCoverUrl, withCoverParam } from '../utils/coverBackdrop'
+import defaultLocalCover from '../assets/icon/icon.png'
 
 const router = useRouter()
 const playerStore = usePlayerStore()
@@ -197,10 +198,9 @@ const { likelist } = storeToRefs(userStore)
 
 // 创建一个计算属性来实时判断当前歌曲是否被喜欢
 const isCurrentSongLiked = computed(() => {
-    if (!currentSong.value || !likelist.value) {
-        return false
-    }
-    return likelist.value.includes(currentSong.value.id)
+    const id = currentSong.value?.id
+    if (id === undefined || id === null || id === '') return false
+    return userStore.likelistSet.has(String(id))
 })
 const currentSongArtists = computed(() => getFmSongArtists(currentSong.value))
 const currentSongAlbum = computed(() => getFmSongAlbum(currentSong.value))
@@ -541,13 +541,16 @@ const COVER_RELEASE_BUFFER_MS = 16
 const PANEL_INTRO_DURATION_MS = 1500
 const PANEL_INTRO_BUFFER_MS = 40
 let fmRefreshToken = 0
+let fmPlayToken = 0
 let coverNavigationToken = 0
 let nextCandidateLoadPromise = null
 let nextCandidateLoadShowsPending = false
 let coverReleaseTimer = null
+let coverSettleTimer = null
 let panelIntroTimer = null
 let panelIntroFrame = null
 let skipIntroOnNextActivated = true
+let isFmViewActive = true
 
 function getCurrentFmUserId() {
     const userId = userStore?.user?.userId
@@ -558,8 +561,16 @@ function isActiveFmRefresh(token, userId) {
     return token === fmRefreshToken && getCurrentFmUserId() === userId
 }
 
+function clearCoverSettleTimer() {
+    if (coverSettleTimer) {
+        clearTimeout(coverSettleTimer)
+        coverSettleTimer = null
+    }
+}
+
 function cancelCoverTransitionState() {
     clearCoverReleaseTimer()
+    clearCoverSettleTimer()
     coverNavigating.value = false
     coverPreparingNavigation.value = false
     coverNavigationToken += 1
@@ -624,19 +635,18 @@ function getPrefetchedFmLyric(...songs) {
 }
 
 function scheduleNextCandidateAssetPrefetch() {
+    const isInFmPlayback = playerStore.listInfo?.type === 'personalfm'
+    if (!isFmViewActive && !isInFmPlayback) return
     const poolCandidates = getPlayableFmPoolSongs().slice(0, 2)
     const candidates = [currentSong.value, nextCandidateSong.value, ...poolCandidates].filter(Boolean)
     if (candidates.length === 0) {
-        if (playerStore.gaplessPlayback) void preloadGaplessSongPlayback(null)
+        if (isInFmPlayback && playerStore.gaplessPlayback) void preloadGaplessSongPlayback(null)
         return
     }
     void prefetchSongAssetList(candidates, { quality: quality.value, limit: 3, immediate: true })
+    if (!isInFmPlayback || !playerStore.gaplessPlayback) return
     const gaplessCandidate = nextCandidateSong.value || poolCandidates[0] || null
-    if (playerStore.gaplessPlayback && gaplessCandidate) {
-        void preloadGaplessSongPlayback(gaplessCandidate, { quality: quality.value })
-    } else if (playerStore.gaplessPlayback) {
-        void preloadGaplessSongPlayback(null)
-    }
+    void preloadGaplessSongPlayback(gaplessCandidate || null, { quality: quality.value })
 }
 
 const rightPlaceholderText = computed(() => {
@@ -976,12 +986,14 @@ const startPassiveCoverShift = async direction => {
 
 const runAfterCoverSettles = task => {
     if (typeof task !== 'function') return
+    clearCoverSettleTimer()
     if (typeof window === 'undefined' || !isCoverTransitionBusy()) {
         task()
         return
     }
 
-    window.setTimeout(() => {
+    coverSettleTimer = window.setTimeout(() => {
+        coverSettleTimer = null
         runAfterCoverSettles(task)
     }, getCoverReleaseDelayMs() + COVER_RELEASE_BUFFER_MS)
 }
@@ -1068,6 +1080,7 @@ const togglePlay = async () => {
         return
     }
 
+    const playToken = ++fmPlayToken
     try {
         const sourceSong = currentSong.value
         const targetSongId = sourceSong.id
@@ -1080,7 +1093,7 @@ const togglePlay = async () => {
 
         const preferredQuality = getPreferredQuality(quality.value)
         const trackInfo = await resolveTrackWithMatchedFallback(normalizedCurrentSong, preferredQuality, { id: targetSongId })
-        if (currentSong.value?.id !== targetSongId) return
+        if (playToken !== fmPlayToken || currentSong.value?.id !== targetSongId) return
 
         if (trackInfo && trackInfo.url) {
             const musicUrl = trackInfo.url
@@ -1466,6 +1479,7 @@ onMounted(() => {
 })
 
 onActivated(() => {
+    isFmViewActive = true
     if (skipIntroOnNextActivated) {
         skipIntroOnNextActivated = false
         return
@@ -1477,6 +1491,7 @@ onActivated(() => {
 })
 
 onDeactivated(() => {
+    isFmViewActive = false
     cancelCoverTransitionState()
     nextCandidateLoadShowsPending = false
     clearPanelIntroSchedule()
@@ -1485,6 +1500,8 @@ onDeactivated(() => {
 })
 
 onUnmounted(() => {
+    isFmViewActive = false
+    fmPlayToken += 1
     // 清理所有事件监听器
     window.removeEventListener('fmPlayModeResponse', handleFMPlayModeResponse)
     window.removeEventListener('fmPreviousResponse', handleFMPreviousResponse)
@@ -1517,6 +1534,7 @@ watch(
 watch(
     [() => currentSong.value?.id, currentIndex, () => playedSongs.value.length, () => fmSongs.value.length, loading, coverNavigating, coverPreparingNavigation, quality, () => playerStore.gaplessPlayback],
     () => {
+        if (!isFmViewActive && playerStore.listInfo?.type !== 'personalfm') return
         if (isCoverTransitionBusy()) return
         prefetchNextCandidate()
         scheduleNextCandidateAssetPrefetch()
@@ -1575,12 +1593,16 @@ const handleFMGaplessStarted = async event => {
         return
     }
 
-    const poolIndex = fmSongs.value.findIndex(song => normalizeSongId(song?.id) === targetId)
-    if (poolIndex === -1) return
+    if (!fmSongs.value.some(song => normalizeSongId(song?.id) === targetId)) return
 
     const transitionToken = normalizeSongId(nextCandidateSong.value?.id) === targetId ? await startPassiveCoverShift('next') : null
     const previousCoverLayout = transitionToken === coverNavigationToken ? captureCoverLayout() : null
-    const [nextSongFromPool] = fmSongs.value.splice(poolIndex, 1)
+    const currentPoolIndex = fmSongs.value.findIndex(song => normalizeSongId(song?.id) === targetId)
+    if (currentPoolIndex === -1) {
+        if (transitionToken === coverNavigationToken) scheduleCoverRelease()
+        return
+    }
+    const [nextSongFromPool] = fmSongs.value.splice(currentPoolIndex, 1)
     if (!nextSongFromPool) {
         if (transitionToken === coverNavigationToken) scheduleCoverRelease()
         return

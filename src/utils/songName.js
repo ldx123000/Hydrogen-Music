@@ -30,6 +30,7 @@ export function getSongDisplayName(song, fallback = '', showTranslation = true) 
 
     if (!translation) return baseName;
     if (translation === baseName) return baseName;
+    if (!baseName.includes(translation)) return `${baseName} (${translation})`;
 
     const translationPattern = new RegExp(`[（(]\\s*${escapeRegExp(translation)}\\s*[）)]`);
     if (translationPattern.test(baseName)) return baseName;

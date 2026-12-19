@@ -7,7 +7,8 @@ const {
 } = require('../network')
 
 const allowedNcmApiHosts = new Set(['localhost', '127.0.0.1'])
-const ncmApiCookieUrls = Object.freeze(['http://localhost:36530', 'http://127.0.0.1:36530'])
+const NCM_API_COOKIE_URLS = Object.freeze(['http://localhost:36530', 'http://127.0.0.1:36530'])
+const ncmApiCookieUrls = NCM_API_COOKIE_URLS
 const timeoutNetworkErrorCodes = new Set(['ECONNABORTED', 'ETIMEDOUT', 'ESOCKETTIMEDOUT'])
 const ncmApiRetryDelays = Object.freeze([300, 900])
 const ncmClientLogEndpoint = 'https://clientlogusf.music.163.com/weapi/feedback/weblog'
@@ -122,7 +123,7 @@ const parseSetCookieHeader = rawCookie => {
         if (key === 'samesite') {
             if (/^strict$/i.test(value)) parsedCookie.sameSite = 'strict'
             else if (/^lax$/i.test(value)) parsedCookie.sameSite = 'lax'
-            else if (/^none$/i.test(value) && parsedCookie.secure) parsedCookie.sameSite = 'no_restriction'
+            else if (/^none$/i.test(value)) parsedCookie.sameSite = 'no_restriction'
             return
         }
         if (key === 'max-age') {
@@ -146,13 +147,34 @@ const parseSetCookieHeader = rawCookie => {
         }
     })
 
+    if (parsedCookie.sameSite === 'no_restriction' && !parsedCookie.secure) {
+        parsedCookie.sameSite = undefined
+    }
+
     return parsedCookie
 }
 
-function registerNcmIpc({ ipcMain, win }) {
+function getHeaderCaseInsensitive(headers, targetLower) {
+    let found = ''
+    for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === targetLower) {
+            if (!found) found = headers[key]
+            delete headers[key]
+        }
+    }
+    return found
+}
+
+function registerNcmIpc({ ipcMain, win, getWindow, getSession, waitForNcmApiReady }) {
+    const resolveSession = () => {
+        if (typeof getSession === 'function') return getSession()
+        const activeWin = typeof getWindow === 'function' ? getWindow() : win
+        return activeWin?.webContents?.session || null
+    }
     let sessionCookieRead = null
     async function readNcmApiSessionCookieString() {
-        const cookies = win.webContents.session.cookies
+        const cookies = resolveSession()?.cookies
+        if (!cookies) return ''
         const sources = await Promise.all(ncmApiCookieUrls.map(async url => {
             try {
                 return await cookies.get({ url })
@@ -179,8 +201,23 @@ function registerNcmIpc({ ipcMain, win }) {
         return sessionCookieRead
     }
 
+    async function clearNcmApiCookies() {
+        const cookies = resolveSession()?.cookies
+        if (!cookies) return false
+
+        for (const url of ncmApiCookieUrls) {
+            try {
+                const list = await cookies.get({ url })
+                await Promise.all(list.map(({ name }) => cookies.remove(url, name)))
+            } catch (_) {
+                // ignore cookie cleanup failures for this origin
+            }
+        }
+        return true
+    }
+
     const syncNcmApiResponseCookies = async (urlObj, headers = {}) => {
-        const browserSession = win.webContents.session
+        const browserSession = resolveSession()
         if (!browserSession?.cookies || !urlObj) return
 
         const rawSetCookie = headers['set-cookie'] || headers['Set-Cookie']
@@ -196,7 +233,10 @@ function registerNcmIpc({ ipcMain, win }) {
 
             try {
                 if (parsedCookie.shouldRemove) {
-                    await browserSession.cookies.remove(urlObj.toString(), parsedCookie.name)
+                    const removeUrls = new Set([urlObj.toString(), ...ncmApiCookieUrls])
+                    for (const removeUrl of removeUrls) {
+                        await browserSession.cookies.remove(removeUrl, parsedCookie.name).catch(() => {})
+                    }
                     continue
                 }
 
@@ -216,6 +256,13 @@ function registerNcmIpc({ ipcMain, win }) {
         }
     }
 
+    if (typeof waitForNcmApiReady === 'function') {
+        ipcMain.removeHandler('ncm-api-ready-state')
+        ipcMain.handle('ncm-api-ready-state', () => waitForNcmApiReady())
+    }
+    ipcMain.removeHandler('ncm-api-cookie-clear')
+    ipcMain.handle('ncm-api-cookie-clear', () => clearNcmApiCookies())
+
     ipcMain.removeHandler('ncm-api-request')
     ipcMain.handle('ncm-api-request', async (e, request = {}) => {
         const parsedUrl = parseUrlSafely(request.url)
@@ -230,10 +277,9 @@ function registerNcmIpc({ ipcMain, win }) {
         const mergedParamCookie = mergeCookieStrings(sessionCookieString, normalizedParams.cookie)
         if (mergedParamCookie) normalizedParams.cookie = mergedParamCookie
 
-        const headerCookieSource = normalizedHeaders.Cookie || normalizedHeaders.cookie
+        const headerCookieSource = getHeaderCaseInsensitive(normalizedHeaders, 'cookie')
         const mergedHeaderCookie = mergeCookieStrings(sessionCookieString, headerCookieSource)
         if (mergedHeaderCookie) normalizedHeaders.Cookie = mergedHeaderCookie
-        delete normalizedHeaders.cookie
 
         try {
             const response = await requestWithTransientRetry({
@@ -317,4 +363,8 @@ function registerNcmIpc({ ipcMain, win }) {
     })
 }
 
-module.exports = { registerNcmIpc }
+module.exports = {
+    NCM_API_COOKIE_URLS,
+    parseSetCookieHeader,
+    registerNcmIpc,
+}

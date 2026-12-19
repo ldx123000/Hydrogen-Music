@@ -75,7 +75,7 @@ watch(() => together.state.roomId
     if (next && next[0] === previous?.[0]) scheduleUpdate()
 }, { flush: 'post' })
 
-watch(() => [user.user?.userId, user.localOnlyMode], ([userId, localOnly]) => {
+watch([() => user.user?.userId, () => user.localOnlyMode], ([userId, localOnly]) => {
     clearTimeout(updateTimer)
     pendingSeek = false
     together.reset()

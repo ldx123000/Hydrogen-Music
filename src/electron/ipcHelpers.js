@@ -79,18 +79,29 @@ function sanitizePathToken(value, fallback = 'unknown') {
     return normalized
 }
 
+function toZeroCopyBuffer(data) {
+    if (!data) return Buffer.alloc(0)
+    if (Buffer.isBuffer(data)) return data
+    if (ArrayBuffer.isView(data)) {
+        return Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+    }
+    if (data instanceof ArrayBuffer) return Buffer.from(data)
+    return Buffer.from(data)
+}
+
 function getBufferLength(data) {
     if (!data) return 0
     if (Buffer.isBuffer(data)) return data.length
-    if (data.byteLength && Number.isFinite(data.byteLength)) return data.byteLength
-    return Buffer.from(data).length
+    if (Number.isFinite(data.byteLength)) return data.byteLength
+    return toZeroCopyBuffer(data).length
 }
 
 function getImageMime(format, data) {
-    let mime = (format && String(format).startsWith('image/')) ? format : null
-    if (mime) return mime
+    const normalizedFormat = String(format || '').split(';')[0].trim().toLowerCase()
+    if (normalizedFormat === 'image/jpg') return 'image/jpeg'
+    if (normalizedFormat.startsWith('image/')) return normalizedFormat
 
-    const buf = Buffer.from(data)
+    const buf = toZeroCopyBuffer(data)
     if (buf.length > 12 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) return 'image/png'
     if (buf.length > 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg'
     if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
@@ -117,4 +128,5 @@ module.exports = {
     normalizeTimeout,
     parseUrlSafely,
     sanitizePathToken,
+    toZeroCopyBuffer,
 }

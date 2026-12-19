@@ -408,23 +408,6 @@ const UNICODE_EMOJI_FALLBACKS = Object.freeze({
   'Mufasa': '🦁'
 });
 
-const toBracketMap = map => Object.entries(map).reduce((result, [name, value]) => {
-  result[`[${name}]`] = value;
-  return result;
-}, {});
-
-const aliasFallbackMap = Object.entries(NETEASE_EMOJI_ALIASES).reduce((result, [name, canonicalName]) => {
-  result[name] = NETEASE_EMOJI_TEXT_FALLBACKS[canonicalName] || UNICODE_EMOJI_FALLBACKS[canonicalName] || `[${canonicalName}]`;
-  return result;
-}, {});
-
-// 兼容旧调用：值仍然是可直接显示的文本表情。
-export const ALL_EMOJI_MAP = Object.freeze({
-  ...toBracketMap(NETEASE_EMOJI_TEXT_FALLBACKS),
-  ...toBracketMap(aliasFallbackMap),
-  ...toBracketMap(UNICODE_EMOJI_FALLBACKS)
-});
-
 const normalizeEmojiName = token => {
   if (typeof token !== 'string') return '';
   const trimmed = token.trim();
@@ -434,8 +417,10 @@ const normalizeEmojiName = token => {
 };
 
 const getTextFallback = (name, canonicalName = name) => {
-  return ALL_EMOJI_MAP[`[${name}]`]
-    || ALL_EMOJI_MAP[`[${canonicalName}]`]
+  return NETEASE_EMOJI_TEXT_FALLBACKS[name]
+    || NETEASE_EMOJI_TEXT_FALLBACKS[canonicalName]
+    || UNICODE_EMOJI_FALLBACKS[name]
+    || UNICODE_EMOJI_FALLBACKS[canonicalName]
     || `[${name}]`;
 };
 
@@ -489,61 +474,6 @@ export function resolveEmojiToken(token) {
   }
 
   return null;
-}
-
-/**
- * 将评论文本中的表情文字转换为可显示文本。
- * @param {string} text - 包含表情文字的文本
- * @returns {string} 转换后的文本
- */
-export function parseEmoji(text) {
-  if (!text || typeof text !== 'string') {
-    return text;
-  }
-
-  return text.replace(EMOJI_TOKEN_PATTERN, match => {
-    const resolved = resolveEmojiToken(match);
-    return resolved ? resolved.content : match;
-  });
-}
-
-/**
- * 检查文本是否包含可识别的表情。
- * @param {string} text - 要检查的文本
- * @returns {boolean} 是否包含表情
- */
-export function hasEmoji(text) {
-  if (!text || typeof text !== 'string') {
-    return false;
-  }
-
-  EMOJI_TOKEN_PATTERN.lastIndex = 0;
-  let match;
-  while ((match = EMOJI_TOKEN_PATTERN.exec(text)) !== null) {
-    if (resolveEmojiToken(match[0])) return true;
-  }
-  return false;
-}
-
-/**
- * 获取文本中所有可识别的表情。
- * @param {string} text - 要分析的文本
- * @returns {Array} 表情数组
- */
-export function extractEmojis(text) {
-  if (!text || typeof text !== 'string') {
-    return [];
-  }
-
-  EMOJI_TOKEN_PATTERN.lastIndex = 0;
-  const matches = [];
-  let match;
-  while ((match = EMOJI_TOKEN_PATTERN.exec(text)) !== null) {
-    if (resolveEmojiToken(match[0])) {
-      matches.push(match[0]);
-    }
-  }
-  return matches;
 }
 
 /**

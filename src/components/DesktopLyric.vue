@@ -234,7 +234,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, nextTick, watchEffect } from 'vue';
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue';
 import { normalizePlaybackDuration } from '../utils/player/activationProgress.mjs';
 import { getSongDisplayName } from '../utils/songName';
 import { useStableImageSource } from '../composables/useStableImageSource';
@@ -317,7 +317,6 @@ let lastSeekSerial = 0;
 let activeSongSerial = null;
 let activeSongId = '';
 let lastLyricSyncSequence = 0;
-let lineScanTimingCache = null;
 let baselineWindowWidth = 0;
 let baselineWindowHeightOneLine = 0; // 以“单行歌词高度”为基准的窗口外部高度
 let lastAppliedHeight = 0;
@@ -456,7 +455,9 @@ const dragCurrentPos = ref({ x: 0, y: 0 });
 const originalMinMax = ref(null);
 let dragMoveRaf = 0;
 let dragConstraintToken = 0;
+let dragStartToken = 0;
 let pendingDragDelta = { x: 0, y: 0 };
+let lastScanProgressText = '';
 
 const resetPendingDragDelta = () => {
     pendingDragDelta = { x: 0, y: 0 };
@@ -488,6 +489,7 @@ const restoreDragWindowConstraints = () => {
 
 const resetDragInteractionState = ({ restoreConstraints = false } = {}) => {
     const wasDragging = isDragging.value;
+    dragStartToken += 1;
     dragConstraintToken += 1;
     isDragging.value = false;
     if (restoreConstraints && (wasDragging || originalMinMax.value)) restoreDragWindowConstraints();
@@ -553,12 +555,19 @@ const onDragStart = async (e) => {
     if (!isWinOrLinux || locked.value) return;
     // 仅响应左键
     if (e.button !== 0) return;
+    const token = ++dragStartToken;
+    let releasedEarly = false;
+    const markEarlyRelease = () => {
+        releasedEarly = true;
+    };
+    window.addEventListener('mouseup', markEarlyRelease, { once: true });
+    window.addEventListener('blur', markEarlyRelease, { once: true });
     try {
         e.preventDefault();
         e.stopPropagation();
         const contentBounds = await window.electronAPI?.getLyricWindowContentBounds?.();
         const useBounds = contentBounds || await window.electronAPI?.getLyricWindowBounds?.();
-        if (!useBounds) return;
+        if (releasedEarly || token !== dragStartToken || locked.value || !useBounds) return;
 
         setDragWindowBounds(useBounds);
         originalMinMax.value = null;
@@ -571,7 +580,11 @@ const onDragStart = async (e) => {
         // 监听全局移动/松开，避免移出手柄就终止
         addDragDocumentListeners();
         primeDragWindowConstraints();
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+        window.removeEventListener('mouseup', markEarlyRelease);
+        window.removeEventListener('blur', markEarlyRelease);
+    }
 };
 
 const onDragMove = (e) => {
@@ -708,7 +721,6 @@ const advanceLyricIndexForVisualProgress = visualProgress => {
     if (visualIndex <= currentLyricIndex.value) return false;
 
     currentLyricIndex.value = visualIndex;
-    lineScanTimingCache = null;
     return true;
 };
 
@@ -733,7 +745,7 @@ const estimateLyricVocalDurationSec = text => {
     return 0.18 + cjkCount * 0.16 + latinWords * 0.28 + otherUnits * 0.14 + punctuationCount * 0.12;
 };
 
-const getLineScanTiming = () => {
+const lineScanTiming = computed(() => {
     const index = currentLyricIndex.value;
     const lyrics = lyricsArray.value;
     if (!Array.isArray(lyrics) || index < 0 || index >= lyrics.length) return null;
@@ -744,18 +756,6 @@ const getLineScanTiming = () => {
     const startTime = getLyricLineTime(index);
     if (startTime === null) return null;
 
-    const duration = Number(songDuration.value) || 0;
-    if (
-        lineScanTimingCache
-        && lineScanTimingCache.lyrics === lyrics
-        && lineScanTimingCache.index === index
-        && lineScanTimingCache.text === currentText
-        && lineScanTimingCache.startTime === startTime
-        && lineScanTimingCache.duration === duration
-    ) {
-        return lineScanTimingCache.timing;
-    }
-
     const estimatedDuration = estimateLyricVocalDurationSec(currentText);
     const nextTimedLineTime = findNextTimedLineTime(index);
     const endTime = nextTimedLineTime === null
@@ -764,14 +764,6 @@ const getLineScanTiming = () => {
 
     const rawDuration = endTime - startTime;
     if (!Number.isFinite(rawDuration) || rawDuration < MIN_LINE_SCAN_DURATION_SEC) {
-        lineScanTimingCache = {
-            lyrics,
-            index,
-            text: currentText,
-            startTime,
-            duration,
-            timing: null,
-        };
         return null;
     }
 
@@ -782,21 +774,8 @@ const getLineScanTiming = () => {
         maxDuration
     );
 
-    const timing = {
-        startTime,
-        endTime,
-        scanDuration,
-    };
-    lineScanTimingCache = {
-        lyrics,
-        index,
-        text: currentText,
-        startTime,
-        duration,
-        timing,
-    };
-    return timing;
-};
+    return { startTime, endTime, scanDuration };
+});
 
 const getVisualPlaybackProgress = (now = performance.now()) => {
     if (!playing.value) return playbackClockProgressSec;
@@ -882,11 +861,14 @@ const syncPlaybackClock = (nextProgress, options = {}) => {
 const applyLineScanStyle = percent => {
     const el = lyricElementRef.value;
     if (!el) return;
-    el.style.setProperty('--scan-progress', `${Math.round(percent * 100) / 100}%`);
+    const nextValue = `${Math.round(percent * 100) / 100}%`;
+    if (nextValue === lastScanProgressText) return;
+    lastScanProgressText = nextValue;
+    el.style.setProperty('--scan-progress', nextValue);
 };
 
 const renderLineScan = (visualProgress = getVisualPlaybackProgress()) => {
-    const timing = getLineScanTiming();
+    const timing = lineScanTiming.value;
     if (!timing) {
         lineScanActive.value = false;
         applyLineScanStyle(0);
@@ -914,16 +896,17 @@ const stopLineScanRaf = () => {
 
 const tickLineScan = () => {
     scanRaf = 0;
+    if (!playing.value || !lyricsArray.value.length) return;
     const visualProgress = getVisualPlaybackProgress();
     advanceLyricIndexForVisualProgress(visualProgress);
     renderLineScan(visualProgress);
-    if (playing.value) {
+    if (playing.value && lyricsArray.value.length > 0) {
         scanRaf = requestAnimationFrame(tickLineScan);
     }
 };
 
 const startLineScanRaf = () => {
-    if (scanRaf || !playing.value) return;
+    if (scanRaf || !playing.value || !lyricsArray.value.length) return;
     scanRaf = requestAnimationFrame(tickLineScan);
 };
 
@@ -943,13 +926,15 @@ const progressPercentage = computed(() => {
     return ((currentLyricIndex.value + 1) / lyricsArray.value.length) * 100;
 });
 
-// 当歌词文本或字体大小变化后，重新评估是否需要两行
-watchEffect(() => {
-    // 依赖当前与下一句歌词、字号
-    const _ = currentLyricText.value + '|' + (nextLyricText.value || '') + '|' + lyricFontSize.value;
-    scheduleAdjustLyricLayout();
-    renderLineScan();
-});
+// 当歌词文本或字体大小变化后，重新评估是否需要两行（显式依赖，避免隐式追踪播放状态/时长）
+watch(
+    [currentLyricText, nextLyricText, lyricFontSize],
+    () => {
+        scheduleAdjustLyricLayout();
+        renderLineScan();
+    },
+    { immediate: true }
+);
 
 // 辅助函数
 const getArtistNames = song => {
@@ -991,7 +976,6 @@ const handleLyricUpdate = (event, data) => {
             }
             currentSong.value = data.song;
             lyricsArray.value = data.lyrics || [];
-            lineScanTimingCache = null;
             currentLyricIndex.value = nextSyncState.currentLyricIndex;
             progress.value = nextSyncState.progress;
             if (typeof data.playing === 'boolean') {
@@ -1018,7 +1002,6 @@ const handleLyricUpdate = (event, data) => {
                 lastLyricSyncSequence = incomingSyncSequence;
             }
             currentLyricIndex.value = data.currentIndex;
-            lineScanTimingCache = null;
             progress.value = data.progress;
             songDuration.value = normalizePlaybackDuration(data.duration || songDuration.value);
             syncPlaybackClock(data.progress, { snap: isSeekSync || previousLyricIndex !== data.currentIndex });
@@ -1148,7 +1131,6 @@ const closeLyric = () => {
 // 歌词显示模式切换
 const selectLyricType = (type) => {
     selectedLyricType.value = type;
-    lineScanTimingCache = null;
     hideContextMenu();
 };
 

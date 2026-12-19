@@ -1,8 +1,5 @@
-import pinia from '../store/pinia'
-import { useLibraryStore } from '../store/libraryStore'
-
 const DEFAULT_CACHE_INVALIDATION_TTL_MS = 130000
-const cacheInvalidationTimers = new Map()
+const activeWindows = new Map()
 
 const CACHE_INVALIDATION_KEYS = Object.freeze({
     playlist: 'playlist',
@@ -16,71 +13,54 @@ const CACHE_INVALIDATION_URLS = Object.freeze({
     artistSublist: ['/artist/sublist'],
 })
 
-function normalizeCacheInvalidationUrls(urls) {
+function normalizeUrls(urls) {
     if (!Array.isArray(urls)) return []
-
-    const seenUrls = new Set()
-    return urls.reduce((result, url) => {
-        const normalizedUrl = String(url || '').trim()
-        if (!normalizedUrl || seenUrls.has(normalizedUrl)) return result
-
-        seenUrls.add(normalizedUrl)
-        result.push(normalizedUrl)
-        return result
-    }, [])
+    const seen = new Set()
+    const normalized = []
+    for (const url of urls) {
+        const value = String(url || '').trim()
+        if (!value || seen.has(value)) continue
+        seen.add(value)
+        normalized.push(value)
+    }
+    return normalized
 }
 
-function dedupeNeedTimestampUrls(needTimestamp) {
-    if (!Array.isArray(needTimestamp)) return []
-
-    const seenUrls = new Set()
-    return needTimestamp.reduce((result, url) => {
-        const normalizedUrl = String(url || '').trim()
-        if (!normalizedUrl || seenUrls.has(normalizedUrl)) return result
-
-        seenUrls.add(normalizedUrl)
-        result.push(normalizedUrl)
-        return result
-    }, [])
+export function needsTimestamp(url) {
+    if (!url || activeWindows.size === 0) return false
+    for (const entry of activeWindows.values()) {
+        if (entry.urls.has(url)) return true
+    }
+    return false
 }
 
-function appendNeedTimestampUrls(needTimestamp, urls) {
-    const nextNeedTimestamp = removeNeedTimestampUrls(dedupeNeedTimestampUrls(needTimestamp), urls)
-    return nextNeedTimestamp.concat(urls)
-}
-
-function removeNeedTimestampUrls(needTimestamp, urls) {
-    if (!Array.isArray(needTimestamp)) return []
-    if (urls.length == 0) return needTimestamp.slice()
-
-    const targetUrls = new Set(urls)
-    return needTimestamp.filter(url => !targetUrls.has(url))
+export function clearCacheInvalidationWindows() {
+    for (const entry of activeWindows.values()) {
+        clearTimeout(entry.timerId)
+    }
+    activeWindows.clear()
 }
 
 export function scheduleCacheInvalidationWindow(key, urls, ttlMs = DEFAULT_CACHE_INVALIDATION_TTL_MS) {
     const cacheKey = String(key || '').trim()
-    const normalizedUrls = normalizeCacheInvalidationUrls(urls)
-    if (!cacheKey || normalizedUrls.length == 0) return
+    const normalizedUrls = normalizeUrls(urls)
+    if (!cacheKey || normalizedUrls.length === 0) return
 
     const safeTtlMs = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0
         ? Math.floor(Number(ttlMs))
         : DEFAULT_CACHE_INVALIDATION_TTL_MS
 
-    const libraryStore = useLibraryStore(pinia)
-    const existingTimer = cacheInvalidationTimers.get(cacheKey)
-    if (existingTimer) clearTimeout(existingTimer)
+    const existing = activeWindows.get(cacheKey)
+    if (existing) clearTimeout(existing.timerId)
 
-    libraryStore.needTimestamp = appendNeedTimestampUrls(libraryStore.needTimestamp, normalizedUrls)
-
-    const timerId = setTimeout(() => {
-        if (cacheInvalidationTimers.get(cacheKey) !== timerId) return
-
-        const currentLibraryStore = useLibraryStore(pinia)
-        currentLibraryStore.needTimestamp = removeNeedTimestampUrls(currentLibraryStore.needTimestamp, normalizedUrls)
-        cacheInvalidationTimers.delete(cacheKey)
+    const entry = {
+        urls: new Set(normalizedUrls),
+        timerId: null,
+    }
+    entry.timerId = setTimeout(() => {
+        if (activeWindows.get(cacheKey) === entry) activeWindows.delete(cacheKey)
     }, safeTtlMs)
-
-    cacheInvalidationTimers.set(cacheKey, timerId)
+    activeWindows.set(cacheKey, entry)
 }
 
 export function schedulePlaylistCacheInvalidation(ttlMs = DEFAULT_CACHE_INVALIDATION_TTL_MS) {

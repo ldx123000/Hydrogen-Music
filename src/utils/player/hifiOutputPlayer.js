@@ -64,7 +64,6 @@ class HifiOutputPlayer {
         this._seekTimer = null
         this._seekInFlight = false
         this._pendingSeekPosition = null
-        this._lastSentSeekPosition = null
         this._suppressBackendPositionUntil = 0
         this._analyserContext = null
         this._analyserBuffer = null
@@ -272,7 +271,7 @@ class HifiOutputPlayer {
     }
 
     _handleBackendEvent(payload) {
-        if (!payload || payload.sessionId !== this._sessionId) return
+        if (this._state === 'unloaded' || !payload || payload.sessionId !== this._sessionId) return
 
         if (payload.type === 'load') {
             this._applyState(payload.state, { syncPlaying: true })
@@ -293,10 +292,11 @@ class HifiOutputPlayer {
         } else if (payload.type === 'error') {
             this._applyState(payload.state)
             this._emit('loaderror', null, payload.message || 'hifi-output-error')
-        } else if (payload.type === 'exit' && this._state !== 'unloaded') {
+        } else if (payload.type === 'exit') {
             this._applyState(payload.state)
-            this._state = 'unloaded'
+            this._sessionId = null
             this._setPlaying(false)
+            this.unload()
         } else {
             this._applyState(payload.state)
         }
@@ -366,11 +366,9 @@ class HifiOutputPlayer {
 
         const position = this._pendingSeekPosition
         this._pendingSeekPosition = null
-        if (!Number.isFinite(Number(position))) return
-        if (this._lastSentSeekPosition !== null && Math.abs(position - this._lastSentSeekPosition) < 0.05) return
+        if (!Number.isFinite(position)) return
 
         this._seekInFlight = true
-        this._lastSentSeekPosition = position
         this._suppressBackendPositionUntil = Date.now() + 600
         try {
             await windowApi.seekHifiOutput?.(this._sessionId, position)
@@ -378,12 +376,8 @@ class HifiOutputPlayer {
             // Ignore seek races during unload or rapid track switching.
         } finally {
             this._seekInFlight = false
-            if (this._pendingSeekPosition !== null && this._state !== 'unloaded') {
-                this._seekTimer = setTimeout(() => {
-                    this._seekTimer = null
-                    this._flushPendingSeek()
-                }, 0)
-            }
+            // 拖动仍在继续时由原定时器发送，等待期间已到期才补发最后的位置。
+            if (this._pendingSeekPosition !== null && !this._seekTimer) void this._flushPendingSeek()
         }
     }
 

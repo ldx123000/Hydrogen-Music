@@ -1,5 +1,5 @@
 import { createApp } from 'vue'
-import { installLogSanitizer } from './utils/logSanitizer'
+import { installLogSanitizer } from './shared/logSanitizer.mjs'
 import App from './App.vue'
 import router from './router/router.js'
 import pinia from './store/pinia'

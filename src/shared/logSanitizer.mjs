@@ -7,14 +7,20 @@ const CONSOLE_METHODS = ['log', 'info', 'debug', 'warn', 'error']
 
 function isBase64Text(text) {
     const trimmed = text.trim()
+    if (trimmed.length < BASE64_LOG_MIN_LENGTH) return false
     const compact = trimmed.replace(/\s+/g, '')
     return compact.length >= BASE64_LOG_MIN_LENGTH
         && compact.length / Math.max(trimmed.length, 1) > 0.95
         && BASE64_TEXT_PATTERN.test(compact)
 }
 
-function sanitizeString(value) {
+export function sanitizeString(value) {
     const text = String(value)
+    // O(1) fast path for normal short log messages without data URLs.
+    if (text.length < BASE64_LOG_MIN_LENGTH && !text.includes('data:image/') && !text.includes('DATA:IMAGE/')) {
+        return value
+    }
+
     const trimmed = text.trim()
     if (IMAGE_DATA_URL_PATTERN.test(trimmed)) {
         return `[omitted image data: ${text.length} chars]`
@@ -42,24 +48,71 @@ function isPlainObject(value) {
     return proto === Object.prototype || proto === null
 }
 
-function sanitizeLogValue(value, seen = new WeakSet()) {
+function isNodeBuffer(value) {
+    return typeof Buffer !== 'undefined' && Buffer.isBuffer(value)
+}
+
+export function sanitizeLogValue(value, seen = new WeakSet()) {
     if (typeof value === 'string') return sanitizeString(value)
     if (!value || typeof value !== 'object') return value
     if (value instanceof Error) return value
+    if (isNodeBuffer(value)) {
+        return value.length >= BASE64_LOG_MIN_LENGTH ? `[Buffer ${value.length} bytes]` : value
+    }
     if (seen.has(value)) return '[Circular]'
 
     seen.add(value)
-    if (Array.isArray(value)) return value.map(item => sanitizeLogValue(item, seen))
+    if (Array.isArray(value)) {
+        let changed = false
+        let next = null
+        for (let i = 0; i < value.length; i++) {
+            const item = value[i]
+            const sanitized = sanitizeLogValue(item, seen)
+            if (sanitized !== item) {
+                if (!changed) {
+                    changed = true
+                    next = value.slice()
+                }
+                next[i] = sanitized
+            }
+        }
+        return changed ? next : value
+    }
     if (!isPlainObject(value)) return value
 
-    return Object.fromEntries(
-        Object.entries(value).map(([key, item]) => [key, sanitizeLogValue(item, seen)]),
-    )
+    const entries = Object.entries(value)
+    let changed = false
+    let next = null
+    for (let i = 0; i < entries.length; i++) {
+        const [key, item] = entries[i]
+        const sanitized = sanitizeLogValue(item, seen)
+        if (sanitized !== item) {
+            if (!changed) {
+                changed = true
+                next = { ...value }
+            }
+            next[key] = sanitized
+        }
+    }
+    return changed ? next : value
 }
 
-function sanitizeLogArgs(args) {
+export function sanitizeLogArgs(args) {
     try {
-        return args.map(arg => sanitizeLogValue(arg))
+        let changed = false
+        let next = null
+        for (let i = 0; i < args.length; i++) {
+            const arg = args[i]
+            const sanitized = sanitizeLogValue(arg)
+            if (sanitized !== arg) {
+                if (!changed) {
+                    changed = true
+                    next = args.slice()
+                }
+                next[i] = sanitized
+            }
+        }
+        return changed ? next : args
     } catch (_) {
         return args
     }
@@ -79,3 +132,5 @@ export function installLogSanitizer() {
         console[method] = (...args) => original.apply(console, sanitizeLogArgs(args))
     }
 }
+
+export default installLogSanitizer

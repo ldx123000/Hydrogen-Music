@@ -82,7 +82,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 
 const props = defineProps({
     visible: {
@@ -104,6 +104,17 @@ const isDownloading = ref(false)
 const manualDownloadUrl = ref('')
 const errorMessage = ref('')
 const isActive = ref(false)
+
+watch(() => props.visible, visible => {
+    if (!visible) return
+    if (updateStatus.value !== 'downloading') {
+        updateStatus.value = 'checking'
+        downloadProgress.value = 0
+        isDownloading.value = false
+        manualDownloadUrl.value = ''
+        errorMessage.value = ''
+    }
+})
 
 const title = computed(() => {
     switch (updateStatus.value) {

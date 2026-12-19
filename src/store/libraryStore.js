@@ -1,11 +1,15 @@
-import { defineStore } from "pinia";
+import { markRaw } from 'vue'
+import { defineStore } from 'pinia'
 import { getPlaylistDetail, getRecommendSongs, getHistoryRecommendSongsDetail, playlistDynamic } from '../api/playlist'
 import { getAlbumDetail, albumDynamic } from '../api/album'
 import { getArtistDetail, getArtistFansCount, getArtistTopSong, getArtistAlbum } from '../api/artist'
 import { getArtistMV } from '../api/mv'
 import { getSongDetail } from '../api/song'
-import { mapSongsPlayableStatus } from "../utils/songStatus";
-import { buildAlbumSearchText, buildCloudSongSearchText, buildMVSearchText } from "../utils/songFilter";
+import { getUserPlaylist, getUserPlaylistCount } from '../api/user'
+import { useUserStore } from './userStore'
+import { loadLibraryPages } from '../utils/libraryPages'
+import { mapSongsPlayableStatus } from '../utils/songStatus'
+import { buildAlbumSearchText, buildCloudSongSearchText, buildMVSearchText } from '../utils/songFilter'
 
 const PLAYLIST_PAGE_SIZE = 100
 const PLAYLIST_HYDRATION_CONCURRENCY = 4
@@ -18,11 +22,13 @@ const createPlaylistHydrationState = ({ id = null, total = 0, loaded = 0, status
     status,
     nextOffset,
 })
-const createSearchIndexState = () => ({
+
+const createSearchIndexState = () => markRaw({
     songs: {},
     albums: {},
     mvs: {},
 })
+
 const getSearchEntryKey = (entry, fallbackKey = '0') => String(entry?.id ?? fallbackKey)
 const isBlankValue = value => value == null || value === ''
 const normalizeOptionalId = id => isBlankValue(id) ? '' : String(id)
@@ -32,8 +38,9 @@ const getLibraryDetailCacheKey = (id, routerName) => {
     if (!normalizedName || !normalizedId) return ''
     return `${normalizedName}:${normalizedId}`
 }
+
 const trimRecordMap = (records, limit, fallbackLimit) => {
-    if (!records || typeof records != 'object') return {}
+    if (!records || typeof records !== 'object') return markRaw({})
 
     const parsedLimit = Number(limit)
     const safeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.floor(parsedLimit) : fallbackLimit
@@ -46,17 +53,25 @@ const trimRecordMap = (records, limit, fallbackLimit) => {
     for (let i = 0; i < deleteCount; i++) {
         delete nextRecords[entries[i][0]]
     }
-    return nextRecords
+    return markRaw(nextRecords)
 }
-const hasNeedTimestampUrl = (needTimestamp, url) => {
-    return Array.isArray(needTimestamp) && needTimestamp.includes(url)
-}
+
 const createLibraryDetailToken = key => `${key}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
+function mapDetailSongs(songs = [], privileges = []) {
+    if (!Array.isArray(songs) || songs.length === 0) return []
+    const privilegeList = Array.isArray(privileges) && privileges.length > 0
+        ? (() => {
+            const byId = new Map(privileges.map(item => [String(item?.id ?? ''), item]))
+            return songs.map(song => byId.get(String(song?.id ?? '')))
+        })()
+        : []
+    const mapped = mapSongsPlayableStatus(songs, privilegeList) || []
+    return mapped.map(song => (song && typeof song === 'object' ? markRaw(song) : song))
+}
 
 function indexPlaylistSongs(songs, privileges = []) {
-    const privilegesById = new Map(privileges.map(item => [String(item.id), item]))
-    const playable = mapSongsPlayableStatus(songs, songs.map(song => privilegesById.get(String(song.id))))
+    const playable = mapDetailSongs(songs, privileges)
     return new Map(playable.map(song => [String(song.id), song]))
 }
 
@@ -69,7 +84,7 @@ async function loadPlaylistSongs(trackIds, options, knownSongs) {
     let fetched
     if (missingIds.size) {
         const result = await getSongDetail([...missingIds], options)
-        fetched = indexPlaylistSongs(result.songs, result.privileges)
+        fetched = indexPlaylistSongs(result?.songs || [], result?.privileges || [])
     }
     return trackIds.map(({ id }) => knownSongs.get(String(id)) || fetched?.get(String(id))).filter(Boolean)
 }
@@ -79,42 +94,48 @@ const searchLookup = (section, buildText) => state => {
     return (entry, fallbackKey) => index[getSearchEntryKey(entry, fallbackKey)] || buildText(entry)
 }
 
+let recommendRequestToken = 0
+let recommendPlaybackToken = 0
+
 export const useLibraryStore = defineStore('libraryStore', {
-    state: () => {
-        return {
-            listType1: 0,
-            listType2: 0,
-            artistPageType: 0,
-            libraryList: null,
-            libraryListAlbum: null,
-            libraryListAritist: null,
-            playlistCount: null,
-            playlistUserCreated: null,
-            playlistUserSub: null,
-            playlistOverviewVersion: 0,
-            playlistOverviewRefreshSilent: false,
-            libraryInfo: null,
-            lastLibraryRoute: null,
-            lastLibraryScrollTop: 0,
-            restoreLibraryScrollOnActivate: false,
-            detailScrollMemory: {},
-            detailScrollMemoryLimit: 100,
-            detailCache: {},
-            detailCacheLimit: 20,
-            playlistHydration: createPlaylistHydrationState(),
-            libraryDetailToken: null,
-            playlistHydrationPromise: null,
-            librarySongs: null,
-            libraryAlbum: null,
-            libraryMV: null,
-            searchIndexById: createSearchIndexState(),
-            needTimestamp: [],
-            libraryDetailKey: '',
-            libraryDetailStatus: 'idle',
-            playlistDynamicStatus: 'idle',
-        }
-    },
+    state: () => ({
+        listType1: 0,
+        listType2: 0,
+        artistPageType: 0,
+        libraryList: null,
+        libraryListAlbum: null,
+        libraryListAritist: null,
+        playlistCount: null,
+        playlistUserCreated: null,
+        playlistUserSub: null,
+        playlistOverviewVersion: 0,
+        playlistOverviewRequest: null,
+        playlistOverviewLoadedKey: null,
+        playlistOverviewRefreshSilent: false,
+        libraryInfo: null,
+        lastLibraryRoute: null,
+        lastLibraryScrollTop: 0,
+        restoreLibraryScrollOnActivate: false,
+        detailScrollMemory: markRaw({}),
+        detailScrollMemoryLimit: 100,
+        detailCache: markRaw({}),
+        detailCacheLimit: 20,
+        playlistHydration: createPlaylistHydrationState(),
+        libraryDetailToken: null,
+        playlistHydrationPromise: null,
+        librarySongs: null,
+        recommendSongs: [],
+        pendingSubscriptions: markRaw(new Set()),
+        libraryAlbum: null,
+        libraryMV: null,
+        searchIndexById: createSearchIndexState(),
+        libraryDetailKey: '',
+        libraryDetailStatus: 'idle',
+        playlistDynamicStatus: 'idle',
+    }),
     getters: {
+        activePlaylist: state => state.libraryDetailToken && state.libraryDetailKey === `playlist:${state.libraryInfo?.id}`
+            ? state.libraryInfo : null,
         getSongSearchText: searchLookup('songs', buildCloudSongSearchText),
         getAlbumSearchText: searchLookup('albums', buildAlbumSearchText),
         getMVSearchText: searchLookup('mvs', buildMVSearchText),
@@ -124,69 +145,81 @@ export const useLibraryStore = defineStore('libraryStore', {
             if (type == 0) this.libraryList = this.playlistUserCreated
             else if (type == 1) this.libraryList = this.playlistUserSub
         },
-        updateLibrary(libraryData) {
-            this.libraryData = libraryData
-        },
-        updateUserPlaylistCount(listCount) {
-            this.playlistCount = listCount
-        },
-        updateUserPlaylist(playlist) {
-            this.playlistUserCreated = playlist.splice(0, this.playlistCount.createdPlaylistCount)
-            this.playlistUserSub = playlist.splice(0, this.playlistCount.subPlaylistCount)
+        loadPlaylistOverview(options = {}) {
+            const userStore = useUserStore()
+            const uid = normalizeOptionalId(userStore.user?.userId)
+            if (!uid || userStore.localOnlyMode) return false
+            const version = this.playlistOverviewVersion
+            const key = `${uid}:${version}`
+            const pending = this.playlistOverviewRequest
+            if (pending?.key === key) return pending.promise
+            if (options.reuse && this.playlistUserCreated && this.playlistOverviewLoadedKey === key) return true
+
+            // 侧栏和添加到歌单弹窗共用在途请求，切换账号或歌单有变动时丢弃旧结果。
+            const request = markRaw({ key })
+            this.playlistOverviewRequest = request
+            const isActive = () => this.playlistOverviewRequest === request && this.playlistOverviewVersion === version
+                && normalizeOptionalId(userStore.user?.userId) === uid && !userStore.localOnlyMode
+            const fetchPage = page => getUserPlaylist({ uid, ...page, timestamp: Date.now() }, options)
+            request.promise = Promise.all([
+                getUserPlaylistCount(options),
+                loadLibraryPages(fetchPage, isActive, { limit: 500 }),
+            ]).then(([count, list]) => {
+                if (!isActive() || !list) return false
+                const created = Number(count?.createdPlaylistCount)
+                const subscribed = Number(count?.subPlaylistCount)
+                if ((count?.code != null && count.code != 200) || !Number.isInteger(created) || created < 0
+                    || !Number.isInteger(subscribed) || subscribed < 0) {
+                    throw new Error('未获取到歌单数量')
+                }
+                this.playlistCount = count
+                this.playlistUserCreated = list.slice(0, created)
+                this.playlistUserSub = list.slice(created, created + subscribed)
+                this.playlistOverviewLoadedKey = key
+                return true
+            }).finally(() => {
+                if (this.playlistOverviewRequest === request) this.playlistOverviewRequest = null
+            })
+            return request.promise
         },
         markPlaylistOverviewStale({ silent = false } = {}) {
             this.playlistOverviewRefreshSilent = silent
             this.playlistOverviewVersion += 1
         },
         updatePlaylistOverviewTrackCount(playlistId, delta) {
-            const normalizedPlaylistId = String(playlistId ?? '')
-            const parsedDelta = Number(delta)
-            if (!normalizedPlaylistId || !Number.isFinite(parsedDelta) || parsedDelta == 0) return
-
-            const updateItem = item => {
-                if (String(item?.id ?? '') != normalizedPlaylistId) return item
-
-                const nextItem = { ...item }
-                for (const key of PLAYLIST_OVERVIEW_COUNT_FIELDS) {
-                    if (isBlankValue(nextItem[key])) continue
-                    const count = Number(nextItem[key])
-                    if (!Number.isFinite(count)) continue
-                    nextItem[key] = Math.max(0, count + parsedDelta)
-                }
-
-                return nextItem
-            }
-            const updateList = list => Array.isArray(list) ? list.map(updateItem) : list
-
-            this.playlistUserCreated = updateList(this.playlistUserCreated)
-            this.playlistUserSub = updateList(this.playlistUserSub)
-            this.libraryList = updateList(this.libraryList)
-            if (this.libraryInfo && String(this.libraryInfo.id ?? '') == normalizedPlaylistId) {
-                this.libraryInfo = updateItem(this.libraryInfo)
-            }
+            const change = Number(delta)
+            if (!Number.isFinite(change) || !change) return
+            this.applyPlaylistTrackCount(playlistId, count => Math.max(0, Number(count) + change))
         },
         setPlaylistOverviewTrackCount(playlistId, trackCount) {
-            const normalizedPlaylistId = String(playlistId ?? '')
-            const normalizedTrackCount = Math.max(0, Number(trackCount))
-            if (!normalizedPlaylistId || !Number.isFinite(normalizedTrackCount)) return
-
+            const count = Math.max(0, Number(trackCount))
+            if (Number.isFinite(count)) this.applyPlaylistTrackCount(playlistId, () => count)
+        },
+        applyPlaylistTrackCount(playlistId, resolveCount) {
+            const id = normalizeOptionalId(playlistId)
+            if (!id) return
+            const matches = item => normalizeOptionalId(item?.id) === id
             const updateItem = item => {
-                if (String(item?.id ?? '') != normalizedPlaylistId) return item
-
-                const nextItem = { ...item }
+                let next = item
                 for (const key of PLAYLIST_OVERVIEW_COUNT_FIELDS) {
-                    if (!isBlankValue(nextItem[key])) nextItem[key] = normalizedTrackCount
+                    if (isBlankValue(item[key])) continue
+                    const count = resolveCount(item[key])
+                    if (!Number.isFinite(count) || count === item[key]) continue
+                    if (next === item) next = { ...item }
+                    next[key] = count
                 }
-                return nextItem
+                return next
             }
-            const updateList = list => Array.isArray(list) ? list.map(updateItem) : list
 
-            this.playlistUserCreated = updateList(this.playlistUserCreated)
-            this.playlistUserSub = updateList(this.playlistUserSub)
-            this.libraryList = updateList(this.libraryList)
-            if (this.libraryInfo && String(this.libraryInfo.id ?? '') == normalizedPlaylistId) {
-                this.libraryInfo = updateItem(this.libraryInfo)
+            // 侧栏和歌单缓存可能共享数组，只更新一次并保留引用关系。
+            const lists = new Set([this.playlistUserCreated, this.playlistUserSub])
+            if (this.listType1 == 0) lists.add(this.libraryList)
+            for (const list of lists) {
+                if (!Array.isArray(list)) continue
+                const index = list.findIndex(matches)
+                if (index !== -1) list[index] = updateItem(list[index])
             }
+            if (matches(this.activePlaylist)) this.libraryInfo = updateItem(this.libraryInfo)
         },
         resetPlaylistHydration() {
             this.playlistHydration = createPlaylistHydrationState()
@@ -197,6 +230,10 @@ export const useLibraryStore = defineStore('libraryStore', {
             this.playlistHydrationPromise = null
         },
         resetAccountState() {
+            recommendRequestToken += 1
+            recommendPlaybackToken += 1
+            this.recommendSongs = []
+            this.pendingSubscriptions = markRaw(new Set())
             this.libraryList = null
             this.libraryListAlbum = null
             this.libraryListAritist = null
@@ -204,13 +241,15 @@ export const useLibraryStore = defineStore('libraryStore', {
             this.playlistUserCreated = null
             this.playlistUserSub = null
             this.playlistOverviewVersion = 0
+            this.playlistOverviewRequest = null
+            this.playlistOverviewLoadedKey = null
             this.playlistOverviewRefreshSilent = false
             this.libraryInfo = null
             this.lastLibraryRoute = null
             this.lastLibraryScrollTop = 0
             this.restoreLibraryScrollOnActivate = false
-            this.detailScrollMemory = {}
-            this.detailCache = {}
+            this.detailScrollMemory = markRaw({})
+            this.detailCache = markRaw({})
             this.librarySongs = null
             this.libraryAlbum = null
             this.libraryMV = null
@@ -226,10 +265,10 @@ export const useLibraryStore = defineStore('libraryStore', {
                 this.searchIndexById = createSearchIndexState()
                 return
             }
-            this.searchIndexById = {
+            this.searchIndexById = markRaw({
                 ...this.searchIndexById,
                 [section]: {},
-            }
+            })
         },
         indexLibrarySongs(songs, { append = false } = {}) {
             const nextSongsIndex = append ? { ...(this.searchIndexById?.songs || {}) } : {}
@@ -237,10 +276,10 @@ export const useLibraryStore = defineStore('libraryStore', {
             targetSongs.forEach((song, index) => {
                 nextSongsIndex[getSearchEntryKey(song, `song-${index}`)] = buildCloudSongSearchText(song)
             })
-            this.searchIndexById = {
+            this.searchIndexById = markRaw({
                 ...this.searchIndexById,
                 songs: nextSongsIndex,
-            }
+            })
         },
         indexLibraryAlbums(albums) {
             const nextAlbumsIndex = {}
@@ -248,10 +287,10 @@ export const useLibraryStore = defineStore('libraryStore', {
             targetAlbums.forEach((album, index) => {
                 nextAlbumsIndex[getSearchEntryKey(album, `album-${index}`)] = buildAlbumSearchText(album)
             })
-            this.searchIndexById = {
+            this.searchIndexById = markRaw({
                 ...this.searchIndexById,
                 albums: nextAlbumsIndex,
-            }
+            })
         },
         indexLibraryMVs(mvs) {
             const nextMvsIndex = {}
@@ -259,10 +298,10 @@ export const useLibraryStore = defineStore('libraryStore', {
             targetMvs.forEach((mv, index) => {
                 nextMvsIndex[getSearchEntryKey(mv, `mv-${index}`)] = buildMVSearchText(mv)
             })
-            this.searchIndexById = {
+            this.searchIndexById = markRaw({
                 ...this.searchIndexById,
                 mvs: nextMvsIndex,
-            }
+            })
         },
         trimDetailScrollMemory() {
             this.detailScrollMemory = trimRecordMap(this.detailScrollMemory, this.detailScrollMemoryLimit, 100)
@@ -273,7 +312,9 @@ export const useLibraryStore = defineStore('libraryStore', {
 
             const parsedTop = Number(top)
             const normalizedTop = Number.isFinite(parsedTop) ? Math.max(0, parsedTop) : 0
-            if (!this.detailScrollMemory || typeof this.detailScrollMemory != 'object') this.detailScrollMemory = {}
+            if (!this.detailScrollMemory || typeof this.detailScrollMemory !== 'object') {
+                this.detailScrollMemory = markRaw({})
+            }
 
             this.detailScrollMemory[targetPath] = {
                 top: normalizedTop,
@@ -295,8 +336,8 @@ export const useLibraryStore = defineStore('libraryStore', {
             this.detailCache = trimRecordMap(this.detailCache, this.detailCacheLimit, 20)
         },
         invalidateLibraryDetailCache(id = null, routerName = null) {
-            if (!this.detailCache || typeof this.detailCache != 'object') {
-                this.detailCache = {}
+            if (!this.detailCache || typeof this.detailCache !== 'object') {
+                this.detailCache = markRaw({})
                 return
             }
 
@@ -315,28 +356,29 @@ export const useLibraryStore = defineStore('libraryStore', {
                     if (key.endsWith(`:${normalizedId}`)) delete this.detailCache[key]
                 })
             } else {
-                this.detailCache = {}
+                this.detailCache = markRaw({})
                 return
             }
 
-            this.detailCache = { ...this.detailCache }
+            this.detailCache = markRaw({ ...this.detailCache })
         },
         invalidatePlaylistDetailCache(id = null) {
             this.invalidateLibraryDetailCache(id, 'playlist')
 
             const normalizedId = normalizeOptionalId(id)
             const hydrationId = String(this.playlistHydration?.id || '')
-            if (!normalizedId || hydrationId == normalizedId) {
+            if (!normalizedId || hydrationId === normalizedId) {
                 this.cancelLibraryDetailLoad()
                 this.resetPlaylistHydration()
             }
         },
-        cacheCurrentLibraryDetail(id, routerName) {
+        cacheCurrentLibraryDetail(id, routerName, extra = {}) {
             const key = getLibraryDetailCacheKey(id, routerName)
-            if (key != this.libraryDetailKey || this.libraryDetailStatus != 'ready' || String(this.libraryInfo?.id) != String(id)) return
-            if (!this.detailCache || typeof this.detailCache != 'object') this.detailCache = {}
+            if (key !== this.libraryDetailKey || this.libraryDetailStatus !== 'ready' || String(this.libraryInfo?.id) !== String(id)) return
+            if (!this.detailCache || typeof this.detailCache !== 'object') this.detailCache = markRaw({})
 
-            this.detailCache[key] = {
+            const existing = this.detailCache[key]
+            this.detailCache[key] = markRaw({
                 libraryInfo: this.libraryInfo,
                 librarySongs: this.librarySongs,
                 libraryAlbum: this.libraryAlbum,
@@ -344,10 +386,11 @@ export const useLibraryStore = defineStore('libraryStore', {
                 artistPageType: this.artistPageType,
                 playlistDynamicStatus: this.playlistDynamicStatus,
                 playlistHydration: { ...(this.playlistHydration || createPlaylistHydrationState()) },
+                playlistPrivileges: extra.privileges ?? existing?.playlistPrivileges ?? null,
                 // 索引更新时整段替换，缓存可以直接保留当前版本。
                 searchIndexById: this.searchIndexById,
                 updatedAt: Date.now(),
-            }
+            })
             this.trimDetailCache()
         },
         restoreLibraryDetailFromCache(id, routerName) {
@@ -357,45 +400,40 @@ export const useLibraryStore = defineStore('libraryStore', {
 
             cached.updatedAt = Date.now()
             this.libraryInfo = cached.libraryInfo
-            this.librarySongs = cached.librarySongs
+            this.librarySongs = Array.isArray(cached.librarySongs) ? cached.librarySongs.slice() : cached.librarySongs
             this.libraryAlbum = cached.libraryAlbum
             this.libraryMV = cached.libraryMV
             this.artistPageType = Number.isInteger(cached.artistPageType) ? cached.artistPageType : 0
             this.searchIndexById = cached.searchIndexById
             this.libraryDetailStatus = 'ready'
 
-            if (routerName == 'playlist') {
+            if (routerName === 'playlist') {
                 this.playlistDynamicStatus = cached.playlistDynamicStatus
-                if (this.playlistDynamicStatus != 'ready') void this.updatePlaylistDynamic(id, this.libraryDetailToken)
+                if (this.playlistDynamicStatus !== 'ready') void this.updatePlaylistDynamic(id, this.libraryDetailToken)
                 this.playlistHydration = { ...(cached.playlistHydration || createPlaylistHydrationState()) }
-                this.resumePlaylistHydrationFromCache(id)
+                this.resumePlaylistHydrationFromCache(id, cached.playlistPrivileges)
             } else {
                 this.resetPlaylistHydration()
             }
 
             return true
         },
-        shouldBypassLibraryDetailCache(routerName) {
-            return routerName == 'playlist' && (
-                hasNeedTimestampUrl(this.needTimestamp, '/playlist/detail')
-                || hasNeedTimestampUrl(this.needTimestamp, '/playlist/track/all')
-            )
-        },
         async waitForPlaylistHydration(id) {
             const targetId = String(id)
             const token = this.libraryDetailToken
-            if (String(this.playlistHydration.id) != targetId) return false
-            while (this.libraryDetailToken == token && this.playlistHydration.status == 'loading' && this.playlistHydrationPromise) {
+            if (String(this.playlistHydration.id) !== targetId) return false
+            while (this.libraryDetailToken === token && this.playlistHydration.status === 'loading' && this.playlistHydrationPromise) {
                 try {
                     await this.playlistHydrationPromise
-                } catch (error) {
+                } catch (_) {
                     return false
                 }
             }
-            return this.libraryDetailToken == token && this.playlistHydration.status == 'completed'
+            return this.libraryDetailToken === token && this.playlistHydration.status === 'completed'
         },
         async hydratePlaylistRemaining(trackIds, token, initialOffset, options, knownSongs) {
             const pageCount = Math.ceil((trackIds.length - initialOffset) / PLAYLIST_PAGE_SIZE)
+            if (pageCount <= 0) return []
             const pages = []
             let cursor = 0
             const worker = async () => {
@@ -417,7 +455,7 @@ export const useLibraryStore = defineStore('libraryStore', {
         startPlaylistHydrationTask(playlistId, trackIds, token, initialOffset, options, knownSongs) {
             const hydrationTask = this.hydratePlaylistRemaining(trackIds, token, initialOffset, options, knownSongs)
                 .then(remainingSongs => {
-                    if (this.libraryDetailToken != token) return
+                    if (this.libraryDetailToken !== token) return
                     this.librarySongs.push(...remainingSongs)
                     this.indexLibrarySongs(remainingSongs, { append: true })
                     const loaded = this.librarySongs.length
@@ -428,7 +466,7 @@ export const useLibraryStore = defineStore('libraryStore', {
                     this.cacheCurrentLibraryDetail(playlistId, 'playlist')
                 })
                 .catch(error => {
-                    if (this.libraryDetailToken != token) return
+                    if (this.libraryDetailToken !== token) return
                     console.error('加载剩余歌曲失败:', error)
                     this.playlistHydration.status = 'failed'
                     this.cacheCurrentLibraryDetail(playlistId, 'playlist')
@@ -436,28 +474,44 @@ export const useLibraryStore = defineStore('libraryStore', {
                 .finally(() => {
                     if (this.playlistHydrationPromise === hydrationTask) this.playlistHydrationPromise = null
                 })
-            this.playlistHydrationPromise = hydrationTask
+            this.playlistHydrationPromise = markRaw(hydrationTask)
             return hydrationTask
         },
-        resumePlaylistHydrationFromCache(id) {
-            if (this.playlistHydration.status == 'completed') return
+        resumePlaylistHydrationFromCache(id, privileges = []) {
+            const status = this.playlistHydration.status
+            const trackIds = this.libraryInfo?.trackIds
+            if (status !== 'loading' && status !== 'failed') return
+            if (!Array.isArray(trackIds) || this.playlistHydration.nextOffset >= trackIds.length) {
+                this.playlistHydration.status = 'completed'
+                return
+            }
             this.playlistHydration.status = 'loading'
-            const knownSongs = new Map((this.libraryInfo.tracks ?? []).map(song => [String(song.id), song]))
-            this.startPlaylistHydrationTask(id, this.libraryInfo.trackIds, this.libraryDetailToken, this.playlistHydration.nextOffset, {}, knownSongs)
+            const knownSongs = indexPlaylistSongs(this.libraryInfo.tracks ?? [], privileges || [])
+            this.startPlaylistHydrationTask(
+                id,
+                trackIds,
+                this.libraryDetailToken,
+                this.playlistHydration.nextOffset,
+                {},
+                knownSongs,
+            )
         },
         async updateLibraryDetail(id, routerName, options = {}) {
             const { force = false, deferRemaining = false } = options
             const key = getLibraryDetailCacheKey(id, routerName)
-            const preserveContent = options.preserveContent === true && this.libraryDetailKey == key && this.libraryDetailStatus == 'ready'
+            const preserveContent = options.preserveContent === true && this.libraryDetailKey === key && this.libraryDetailStatus === 'ready'
             const token = createLibraryDetailToken(key)
             this.libraryDetailToken = token
             this.libraryDetailKey = key
             this.resetPlaylistHydration()
             if (!preserveContent) this.playlistDynamicStatus = 'idle'
-            if (!force && !this.shouldBypassLibraryDetailCache(routerName) && this.restoreLibraryDetailFromCache(id, routerName)) return true
+            if (!force && this.restoreLibraryDetailFromCache(id, routerName)) {
+                if (!deferRemaining && this.playlistHydrationPromise) await this.playlistHydrationPromise
+                return this.libraryDetailToken === token
+            }
 
-            const overview = routerName == 'playlist'
-                ? [...(this.playlistUserCreated || []), ...(this.playlistUserSub || [])].find(item => String(item.id) == String(id))
+            const overview = routerName === 'playlist'
+                ? [...(this.playlistUserCreated || []), ...(this.playlistUserSub || [])].find(item => String(item.id) === String(id))
                 : null
             if (!preserveContent) {
                 this.libraryInfo = overview ? { ...overview, followed: overview.subscribed } : null
@@ -468,25 +522,26 @@ export const useLibraryStore = defineStore('libraryStore', {
                 this.libraryDetailStatus = 'loading'
                 this.resetSearchIndex()
             }
+            let cachedExtra
             try {
-                if (routerName == 'playlist') {
+                if (routerName === 'playlist') {
                     const initialLoad = this.loadPlaylistDetail(id, token, { ...options, preserveContent })
                     // 复用同步结果时，剩余分页可能已启动，不能再用首屏任务覆盖它。
-                    if (!this.playlistHydrationPromise) this.playlistHydrationPromise = initialLoad
-                    await initialLoad
-                    if (this.libraryDetailToken == token && this.playlistHydrationPromise === initialLoad) this.playlistHydrationPromise = null
+                    if (!this.playlistHydrationPromise) this.playlistHydrationPromise = markRaw(initialLoad)
+                    cachedExtra = await initialLoad
+                    if (this.libraryDetailToken === token && this.playlistHydrationPromise === initialLoad) this.playlistHydrationPromise = null
                 }
-                if (routerName == 'album') await this.updateAlbumDetail(id, token)
-                if (routerName == 'artist') await this.updateArtistDetail(id, token)
-                if (this.libraryDetailToken != token) return false
+                if (routerName === 'album') await this.updateAlbumDetail(id, token)
+                if (routerName === 'artist') await this.updateArtistDetail(id, token)
+                if (this.libraryDetailToken !== token) return false
                 this.libraryDetailStatus = 'ready'
-                this.cacheCurrentLibraryDetail(id, routerName)
+                this.cacheCurrentLibraryDetail(id, routerName, cachedExtra)
                 if (!deferRemaining && this.playlistHydrationPromise) await this.playlistHydrationPromise
-                return this.libraryDetailToken == token
+                return this.libraryDetailToken === token
             } catch (error) {
-                if (this.libraryDetailToken != token) return false
+                if (this.libraryDetailToken !== token) return false
                 this.libraryDetailStatus = 'failed'
-                if (routerName == 'playlist') this.playlistHydration.status = 'failed'
+                if (routerName === 'playlist') this.playlistHydration.status = 'failed'
                 throw error
             }
         },
@@ -494,16 +549,17 @@ export const useLibraryStore = defineStore('libraryStore', {
             return this.updateLibraryDetail(id, 'playlist', { ...options, force: true, preserveContent: true })
         },
         async updatePlaylistDynamic(id, token = this.libraryDetailToken) {
+            if (!this.libraryInfo) return
             this.playlistDynamicStatus = 'loading'
             const followed = this.libraryInfo.followed
             try {
                 const result = await playlistDynamic(id)
-                if (this.libraryDetailToken != token) return
-                if (this.libraryInfo.followed == followed) this.libraryInfo.followed = result.subscribed
+                if (this.libraryDetailToken !== token || !this.libraryInfo) return
+                if (this.libraryInfo.followed === followed) this.libraryInfo.followed = result.subscribed
                 this.playlistDynamicStatus = 'ready'
                 this.cacheCurrentLibraryDetail(id, 'playlist')
             } catch (error) {
-                if (this.libraryDetailToken != token) return
+                if (this.libraryDetailToken !== token) return
                 console.error('加载歌单收藏状态失败:', error)
                 this.playlistDynamicStatus = 'failed'
             }
@@ -512,9 +568,10 @@ export const useLibraryStore = defineStore('libraryStore', {
             const playlistId = String(id)
             this.playlistHydration = createPlaylistHydrationState({ id: playlistId, status: 'loading' })
             const result = detailResult ?? await getPlaylistDetail({ id: playlistId }, options)
-            if (this.libraryDetailToken != token) return
-            const playlist = result.playlist
-            const trackIds = playlist.trackIds
+            if (this.libraryDetailToken !== token) return
+            const playlist = result?.playlist
+            if (!playlist) throw new Error('playlist-detail-empty')
+            const trackIds = Array.isArray(playlist.trackIds) ? playlist.trackIds : []
             playlist.followed = playlist.subscribed
             if (!options.preserveContent) {
                 this.libraryInfo = playlist
@@ -534,7 +591,7 @@ export const useLibraryStore = defineStore('libraryStore', {
             if (!nextOffset && trackIds.length) {
                 const firstIds = trackIds.slice(0, PLAYLIST_PAGE_SIZE)
                 songs = await loadPlaylistSongs(firstIds, options, knownSongs)
-                if (this.libraryDetailToken != token) return
+                if (this.libraryDetailToken !== token) return
                 nextOffset = firstIds.length
             }
             if (options.preserveContent) {
@@ -547,117 +604,94 @@ export const useLibraryStore = defineStore('libraryStore', {
             this.playlistHydration = createPlaylistHydrationState({
                 id: playlistId, total: trackIds.length, loaded: songs.length,
                 nextOffset,
-                status: nextOffset == trackIds.length ? 'completed' : 'loading',
+                status: nextOffset === trackIds.length ? 'completed' : 'loading',
             })
             if (nextOffset < trackIds.length) {
                 this.startPlaylistHydrationTask(playlistId, trackIds, token, nextOffset, options, knownSongs)
             }
+            return { privileges: result.privileges || null }
         },
         async updateAlbumDetail(id, token = this.libraryDetailToken) {
-            let params = {
-                id: id,
-                // timestamp: new Date().getTime()
-            }
-            await Promise.all([getAlbumDetail(params), albumDynamic(id)]).then(results => {
-                if (this.libraryDetailToken != token) return
-                const albumDetail = results[0]
-                this.libraryInfo = albumDetail.album
+            const [albumDetail, dynamicResult] = await Promise.all([getAlbumDetail({ id }), albumDynamic(id)])
+            if (this.libraryDetailToken !== token) return
+            this.libraryInfo = albumDetail.album
 
-                const playableSongs = mapSongsPlayableStatus(albumDetail.songs) || []
-                const albumCover = this.libraryInfo?.picUrl || this.libraryInfo?.blurPicUrl || null
-
-                this.librarySongs = playableSongs.map((song = {}) => {
-                    // 确保播放器在专辑场景下总能拿到封面
-                    if (!song.al) song.al = {}
-                    if (!song.al.picUrl && albumCover) song.al.picUrl = albumCover
-                    return song
-                })
-                this.indexLibrarySongs(this.librarySongs)
-                this.libraryInfo.followed = results[1].isSub
+            const albumCover = this.libraryInfo?.picUrl || this.libraryInfo?.blurPicUrl || null
+            const songs = (albumDetail.songs || []).map((song = {}) => {
+                if (!song.al) song.al = {}
+                if (!song.al.picUrl && albumCover) song.al.picUrl = albumCover
+                return song
             })
+            this.librarySongs = mapDetailSongs(songs)
+            this.indexLibrarySongs(this.librarySongs)
+            if (this.libraryInfo) this.libraryInfo.followed = dynamicResult?.isSub
         },
         async updateArtistDetail(id, token = this.libraryDetailToken) {
-            let params = {
-                id: id,
-                // timestamp: new Date().getTime()
+            const [artistResult, fansResult] = await Promise.all([getArtistDetail({ id }), getArtistFansCount(id)])
+            if (this.libraryDetailToken !== token) return
+            artistResult.artist.follow = fansResult?.data
+            artistResult.artist.followed = fansResult?.data?.follow
+            this.libraryInfo = artistResult.artist
+
+            const songIds = (artistResult.hotSongs || []).map(song => song.id).filter(Boolean)
+            if (songIds.length === 0) {
+                this.librarySongs = []
+                this.indexLibrarySongs([])
+                return
             }
-            await Promise.all([getArtistDetail(params), getArtistFansCount(id)]).then(async results => {
-                if (this.libraryDetailToken != token) return
-                results[0].artist.follow = results[1].data
-                results[0].artist.followed = results[1].data.follow
-                this.libraryInfo = results[0].artist
-                
-                // 获取热门歌曲的完整详情（包括封面）
-                const songIds = results[0].hotSongs.map(song => song.id)
-                const songDetailResult = await getSongDetail(songIds)
-                if (this.libraryDetailToken != token) return
-                
-                // 使用详情API返回的完整歌曲数据
-                this.librarySongs = mapSongsPlayableStatus(songDetailResult.songs)
-                this.indexLibrarySongs(this.librarySongs)
-            })
+
+            const songDetailResult = await getSongDetail(songIds)
+            if (this.libraryDetailToken !== token) return
+
+            this.librarySongs = mapDetailSongs(songDetailResult?.songs, songDetailResult?.privileges)
+            this.indexLibrarySongs(this.librarySongs)
         },
-        //获取歌手热门歌曲前50首，并更新Store数据
+        // 获取歌手热门歌曲前50首，并更新Store数据
         async updateArtistTopSong(id) {
             const token = this.libraryDetailToken
-            let params = {
-                id: id,
-                // timestamp: new Date().getTime()
+            const result = await getArtistTopSong({ id })
+            if (this.libraryDetailToken !== token) return
+
+            const songIds = (result?.songs || []).map(song => song.id).filter(Boolean)
+            if (songIds.length === 0) {
+                this.librarySongs = []
+                this.indexLibrarySongs([])
+                return
             }
-            await getArtistTopSong(params).then(async result => {
-                if (this.libraryDetailToken != token) return
-                // 获取所有歌曲ID
-                const songIds = result.songs.map(song => song.id)
-                
-                // 使用歌曲详情API获取完整信息（包括正确的封面）
-                const songDetailResult = await getSongDetail(songIds)
-                if (this.libraryDetailToken != token) return
-                
-                // 使用详情API返回的完整歌曲数据
-                this.librarySongs = mapSongsPlayableStatus(songDetailResult.songs)
-                this.indexLibrarySongs(this.librarySongs)
-            })
+
+            const songDetailResult = await getSongDetail(songIds)
+            if (this.libraryDetailToken !== token) return
+
+            this.librarySongs = mapDetailSongs(songDetailResult?.songs, songDetailResult?.privileges)
+            this.indexLibrarySongs(this.librarySongs)
         },
-        //获取歌手专辑，并更新Store数据
+        // 获取歌手专辑，并更新Store数据
         async updateArtistAlbum(id) {
             const token = this.libraryDetailToken
-            let params = {
-                id: id,
-                limit: 500,
-                offset: 0
-                // timestamp: new Date().getTime()
-            }
-            await getArtistAlbum(params).then(result => {
-                if (this.libraryDetailToken != token) return
-                this.libraryAlbum = result.hotAlbums
-                this.indexLibraryAlbums(this.libraryAlbum)
-            })
+            const result = await getArtistAlbum({ id, limit: 500, offset: 0 })
+            if (this.libraryDetailToken !== token) return
+            this.libraryAlbum = (result?.hotAlbums || []).map(item => (item && typeof item === 'object' ? markRaw(item) : item))
+            this.indexLibraryAlbums(this.libraryAlbum)
         },
-        //获取歌手MV，并更新Store数据
+        // 获取歌手MV，并更新Store数据
         async updateArtistsMV(id) {
             const token = this.libraryDetailToken
-            let params = {
-                id: id,
-                limit: 500,
-                offset: 0
-                // timestamp: new Date().getTime()
-            }
-            await getArtistMV(params).then(result => {
-                if (this.libraryDetailToken != token) return
-                this.libraryMV = result.mvs
-                this.indexLibraryMVs(this.libraryMV)
-            })
+            const result = await getArtistMV({ id, limit: 500, offset: 0 })
+            if (this.libraryDetailToken !== token) return
+            this.libraryMV = (result?.mvs || []).map(item => (item && typeof item === 'object' ? markRaw(item) : item))
+            this.indexLibraryMVs(this.libraryMV)
+        },
+        async loadRecommendSongsForPlayback() {
+            const token = ++recommendPlaybackToken
+            const result = await getRecommendSongs()
+            if (token === recommendPlaybackToken) return mapDetailSongs(result?.data?.dailySongs || [])
         },
         async updateRecommendSongs(date) {
-            const request = date ? getHistoryRecommendSongsDetail({ date }) : getRecommendSongs()
-            await request.then(result => {
-                const dailySongs = result?.data?.dailySongs || []
-                const historySongs = result?.data?.songs || result?.data?.dailySongs || result?.songs || []
-                const songs = date ? historySongs : dailySongs
-
-                this.librarySongs = mapSongsPlayableStatus(songs) || []
-                this.indexLibrarySongs(this.librarySongs)
-            })
+            const token = ++recommendRequestToken
+            const result = await (date ? getHistoryRecommendSongsDetail({ date }) : getRecommendSongs())
+            if (token !== recommendRequestToken) return
+            const songs = date ? result?.data?.songs || result?.data?.dailySongs || result?.songs : result?.data?.dailySongs
+            this.recommendSongs = mapDetailSongs(songs || [])
         },
     },
 })

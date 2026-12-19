@@ -60,10 +60,6 @@ export function createQRcode(key) {
     })
 }
 
-// 兼容旧调用：原 getQRcode 仅取 key
-export function getQRcode() {
-    return getQRcodeKey()
-}
 /**
  * 轮询此接口可获取二维码扫码状态,800 为二维码过期,801 为等待扫码,802 为待确认,803 为授权登录成功(803 状态码下会返回 cookies)
  * 必选参数: key,由第一个接口生成
@@ -127,18 +123,4 @@ export function sendPhoneCaptcha(data) {
         },
         data,
     })
-}
-
-/**
- * 调用此接口 , 可退出登录
- * @returns 
- */
-export function logout() {
-    return request({
-        url: '/logout',
-        method: 'post',
-        params: {
-        
-        },
-    });
 }

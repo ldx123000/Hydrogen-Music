@@ -74,10 +74,13 @@ export function normalizeCoverUrl(url) {
     }
 }
 
-export function withCoverParam(url, size = 512) {
-    const normalizedUrl = normalizeCoverUrl(url)
+function appendCoverParamToNormalizedUrl(normalizedUrl, size = 512) {
     if (!normalizedUrl || normalizedUrl.startsWith('data:') || normalizedUrl.startsWith('blob:')) return normalizedUrl
     return appendQueryParam(normalizedUrl, `param=${size}y${size}`)
+}
+
+export function withCoverParam(url, size = 512) {
+    return appendCoverParamToNormalizedUrl(normalizeCoverUrl(url), size)
 }
 
 export function getSongCoverUrl(song) {
@@ -112,13 +115,34 @@ export function buildCoverBackdropCandidates(song, localBase64Img, { size = 512,
     if (song.type === 'local') return localBase64Img ? [localBase64Img] : []
 
     const candidates = []
-    const pushCandidate = url => {
-        const normalizedUrl = normalizeCoverUrl(url)
-        if (!normalizedUrl) return
+    const seenRaw = new Set()
+    const seenCandidates = new Set()
 
-        const sizedUrl = withCoverParam(normalizedUrl, size)
-        if (sizedUrl && !candidates.includes(sizedUrl)) candidates.push(sizedUrl)
-        if (sizedUrl !== normalizedUrl && !candidates.includes(normalizedUrl)) candidates.push(normalizedUrl)
+    const pushNormalized = normalizedUrl => {
+        if (!normalizedUrl) return
+        const sizedUrl = appendCoverParamToNormalizedUrl(normalizedUrl, size)
+        if (sizedUrl && !seenCandidates.has(sizedUrl)) {
+            seenCandidates.add(sizedUrl)
+            candidates.push(sizedUrl)
+        }
+        if (sizedUrl !== normalizedUrl && !seenCandidates.has(normalizedUrl)) {
+            seenCandidates.add(normalizedUrl)
+            candidates.push(normalizedUrl)
+        }
+    }
+
+    const pushRaw = url => {
+        const raw = normalizeText(url)
+        if (!raw || seenRaw.has(raw)) return
+        seenRaw.add(raw)
+        pushNormalized(normalizeCoverUrl(raw))
+    }
+
+    const nestedSong = song.song && typeof song.song === 'object' ? song.song : null
+    const primaryNormalized = getSongCoverUrl(song)
+    if (primaryNormalized) {
+        seenRaw.add(primaryNormalized)
+        pushNormalized(primaryNormalized)
     }
 
     const fallbackUrls = [
@@ -128,9 +152,9 @@ export function buildCoverBackdropCandidates(song, localBase64Img, { size = 512,
         song.coverDeUrl,
         song.blurPicUrl,
         song.img1v1Url,
+        nestedSong?.al?.picUrl,
     ]
 
-    pushCandidate(getSongCoverUrl(song))
-    fallbackUrls.forEach(pushCandidate)
+    fallbackUrls.forEach(pushRaw)
     return candidates
 }

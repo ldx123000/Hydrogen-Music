@@ -28,7 +28,7 @@ function getCurrentTrack(storeRefs) {
 
 function getArtworkForTrack(track, localBase64) {
   const arts = []
-  if (localBase64) {
+  if (track.type === 'local' && localBase64) {
     arts.push({ src: localBase64 })
   }
   const cover = getSongCoverUrl(track) || null
@@ -58,8 +58,12 @@ function getMediaSessionApi() {
   return navigator.mediaSession
 }
 
+let mediaSessionInitialized = false
+
 export function initMediaSession() {
+  if (mediaSessionInitialized) return
   if (typeof navigator === 'undefined') return
+  mediaSessionInitialized = true
 
   const platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || ''
   const isMac = /Mac/i.test(platform)
@@ -67,7 +71,7 @@ export function initMediaSession() {
 
   const playerStore = usePlayerStore(pinia)
   const refs = storeToRefs(playerStore)
-  const { songList, currentIndex, playing, progress, time, localBase64Img, showSongTranslation, playMode, shuffledList, shuffleIndex, songId } = refs
+  const { playing, progress, time, localBase64Img, showSongTranslation, songId } = refs
 
   // 平台与节流参数（封面仅换曲更新；进度略动态且限流）
   const POS_MIN_INTERVAL = 1000 // macOS 更保守，Windows/其他约 1s
@@ -79,13 +83,14 @@ export function initMediaSession() {
   let lastPos = -1
   let lastTs = 0
   let lastMetadataDuration = 0
+  let lastMetadataSignature = ''
   let burstUntil = 0
   const inBurst = () => Date.now() < burstUntil
 
   const updatePlaybackState = () => {
     try {
       if (!mediaSession) return
-      mediaSession.playbackState = playing.value ? 'playing' : 'paused'
+      mediaSession.playbackState = getCurrentTrack(refs) ? (playing.value ? 'playing' : 'paused') : 'none'
     } catch (_) {}
   }
 
@@ -99,6 +104,7 @@ export function initMediaSession() {
     try { window.playerApi?.sendMetaData?.(null) } catch (_) {}
     updatePosition({ forceZero: true })
     lastMetadataDuration = 0
+    lastMetadataSignature = ''
   }
 
   // 静态模式：允许在“重置”时将进度归零，即便时长未知
@@ -117,7 +123,11 @@ export function initMediaSession() {
       lastPos = position
       lastTs = Date.now()
       if (!mediaSession || typeof mediaSession.setPositionState !== 'function') return
-      if (duration <= 0) return
+      if (duration <= 0) {
+        // 清空或切换曲目时移除上一首的系统进度条。
+        if (forceZero || override?.duration === 0) mediaSession.setPositionState()
+        return
+      }
       const safePosition = Math.max(0, Math.min(position, duration))
       mediaSession.setPositionState({ duration, position: safePosition, playbackRate: 1.0 })
     } catch (_) {}
@@ -141,7 +151,7 @@ export function initMediaSession() {
   }
 
   const updateMetadata = (opts = {}) => {
-    const { resetPosition = true } = opts || {}
+    const { trackChanged = false } = opts
     const cur = getCurrentTrack(refs)
     if (!cur) {
       clearMetadata()
@@ -150,21 +160,33 @@ export function initMediaSession() {
     const title = getSongDisplayName(cur, 'Hydrogen Music', showSongTranslation.value)
     const artists = getArtistsForTrack(cur)
     const artist = artists.join(', ')
-    const album = (cur.al && cur.al.name) || cur.album || ''
+    const album = cur.al?.name || cur.album?.name || (typeof cur.album === 'string' ? cur.album : '')
     const duration = Number(time.value) || 0
     let artwork = getArtworkForTrack(cur, localBase64Img.value)
-    if (isMac && artwork && artwork.length > 1) artwork = [artwork[0]]
+    if (isMac && artwork.length > 1) artwork = [artwork[0]]
+    const trackId = cur && (cur.id || cur.url || 'local')
+    const metadataSignature = [
+      String(trackId ?? ''),
+      title,
+      artist,
+      album,
+      artwork[0]?.src || '',
+      Math.round(duration * 4),
+    ].join('\u0000')
+    if (!trackChanged && metadataSignature === lastMetadataSignature) {
+      updatePlaybackState()
+      return
+    }
     try {
-      if (!artwork || artwork.length === 0) artwork = [{ src: '' }]
       const metadata = {
         title: title,
         artist: artist,
         artists: artists,
         album: album,
-        artwork: artwork || [],
+        artwork: artwork,
         length: duration,
         // 供 mpris 使用的附加字段
-        trackId: (cur && (cur.id || cur.url || 'local')),
+        trackId,
         url: (typeof cur.url === 'string') ? cur.url : ''
       }
 
@@ -175,22 +197,18 @@ export function initMediaSession() {
       try { window.playerApi?.sendMetaData?.(metadata) } catch (_) {}
     } catch (_) {}
     lastMetadataDuration = duration
+    lastMetadataSignature = metadataSignature
     updatePlaybackState()
-    if (resetPosition) {
-      // 换曲瞬间：强制把位置归零，避免系统控件保留上一首进度
-      updatePosition({ forceZero: true })
-      // 开启爆发窗口：接下来几秒内更积极同步进度
-      burstUntil = Date.now() + BURST_WINDOW_MS
-    } else {
-      updatePositionThrottled({ force: true })
-    }
+    // 正常切歌时播放器已归零，恢复队列时则保留保存的进度。
+    if (trackChanged) burstUntil = Date.now() + BURST_WINDOW_MS
+    updatePositionThrottled({ force: true })
   }
 
   const updateMetadataDuration = () => {
     const duration = Number(time.value) || 0
     if (duration <= 0) return
     if (Math.abs(duration - lastMetadataDuration) < 0.25) return
-    updateMetadata({ resetPosition: false })
+    updateMetadata()
   }
 
   // Initial registration of action handlers (SMTC hooks)
@@ -223,10 +241,9 @@ export function initMediaSession() {
   } catch (_) {}
 
   // Static strategy
-  // 1) 仅在曲目切换时设置元数据并进度归零
-  watch([songId, currentIndex, songList, playMode, shuffledList, shuffleIndex, showSongTranslation],
-    ([id, index], [previousId, previousIndex]) =>
-      updateMetadata({ resetPosition: id !== previousId || index !== previousIndex }),
+  // 移除前面的歌曲或过滤在线歌曲只改变下标，不代表换曲。
+  watch([songId, () => getCurrentTrack(refs), showSongTranslation],
+    ([id], [previousId]) => updateMetadata({ trackChanged: id !== previousId }),
     { immediate: true })
   // 1.5) 歌曲真实时长通常在加载后才出现；刷新 metadata，但不重置系统进度。
   watch(time, () => updateMetadataDuration(), { immediate: true })
@@ -248,7 +265,7 @@ export function initMediaSession() {
     // 本地音乐封面异步到达后，补一次 metadata（仅当当前曲目未切换）
     window.addEventListener('mediaSession:updateArtwork', () => {
       // 仅刷新 metadata，不动 position，避免产生闪烁；macOS 下只更新一次 artwork
-      updateMetadata({ resetPosition: false })
+      updateMetadata()
     })
   } catch (_) {}
 }

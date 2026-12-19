@@ -1,15 +1,14 @@
-import { ref, watch, computed, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, reactive, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { getMusicCommentsNew, getMusicCommentFloor, postMusicComment, likeMusicComment } from '../api/song'
 import { getDjProgramCommentsNew, getDjProgramCommentFloor, postDjProgramComment, likeDjProgramComment } from '../api/dj'
-import { usePlayerStore } from '../store/playerStore'
 import { useUserStore } from '../store/userStore'
-import { storeToRefs } from 'pinia'
+import { usePlayerStore } from '../store/playerStore'
 import { noticeOpen } from '../utils/dialog'
 import { getCommentScrollPosition, setCommentScrollPosition, getLastCommentTargetKey, setLastCommentTargetKey } from '../utils/commentScrollMemory'
-import { getIndexedSongOrFirst } from '../utils/songList'
 import { formatCommentTime } from '../utils/commentFormat'
 
 const FLOOR_REPLY_LIMIT = 5
+const COMMENT_PAGE_SIZE = 20
 const COMMENTS_PREFETCH_PX = 200
 
 const getUserName = user => (user && user.nickname) || '未知用户'
@@ -25,81 +24,61 @@ const toPositiveInt = value => {
 }
 
 const createFloorState = replyCount => ({
-    expanded: false,
+    expanded: true,
     loading: false,
     error: '',
     items: [],
     hasMore: replyCount > 0,
     nextTime: -1,
+    seen: new Set(),
     total: replyCount,
 })
 
-export function useCommentsPanel({ emit } = {}) {
-    const playerStore = usePlayerStore()
+// 父组件按歌曲、队列位置和账号重新挂载，所有异步操作绑定本次评论区。
+export function useCommentsPanel({ emit, target }) {
     const userStore = useUserStore()
-    const { songId, songList, currentIndex, listInfo } = storeToRefs(playerStore)
-    const currentTrack = computed(() => {
-        return getIndexedSongOrFirst(songList.value, currentIndex.value)
-    })
-    const isDj = computed(() => listInfo.value && listInfo.value.type === 'dj')
-    const programId = computed(() => {
-        const cur = currentTrack.value
-        return cur && (cur.programId || cur.programID || cur.programid)
-    })
-    const musicCommentId = computed(() => {
-        if (isDj.value) return null
-        const cur = currentTrack.value
-        if (cur?.source === 'siren') return null
-        const curId = cur && (cur.id || cur.songId || cur.musicId)
-        return curId || songId.value || null
-    })
+    const playerStore = usePlayerStore()
+    const isDj = target.type === 'dj'
+    const requestCommentList = isDj ? getDjProgramCommentsNew : getMusicCommentsNew
+    const requestCommentFloor = isDj ? getDjProgramCommentFloor : getMusicCommentFloor
+    const commentsById = new Map()
+    const latestIds = new Set()
+    let disposed = false
 
     const comments = ref([])
     const hotComments = ref([])
     const loading = ref(false)
     const total = ref(0)
     const hasMore = ref(true)
-    const nextCursor = ref('0')
-    const pageNo = ref(1)
-    const limit = ref(20)
+    let nextCursor = '0'
+    let pageNo = 1
     const newComment = ref('')
     const replyingTo = ref(null)
     const submitting = ref(false)
-    const floorReplies = ref({})
+    const floorReplies = reactive(new Map())
     const commentsContainerRef = ref(null)
     const scrollCheckRafId = ref(null)
     const pendingRestoreScrollTop = ref(null)
-
-    const commentTargetKey = computed(() => {
-        if (isDj.value) {
-            return programId.value ? `dj:${programId.value}` : ''
-        }
-        return musicCommentId.value ? `song:${musicCommentId.value}` : ''
-    })
-
-    const resetCommentsScroll = () => {
-        const container = commentsContainerRef.value
-        if (!container) return
-        container.scrollTop = 0
-    }
+    const likingCommentIds = new Set()
+    const confirmedLikes = new Map()
+    let fetchToken = 0
 
     const getDistanceToBottom = () => {
         const container = commentsContainerRef.value
-        if (!container) return Number.POSITIVE_INFINITY
+        if (!container?.clientHeight) return Number.POSITIVE_INFINITY
         return container.scrollHeight - (container.scrollTop + container.clientHeight)
     }
 
-    const cacheCurrentScrollPosition = (targetKey = commentTargetKey.value) => {
+    const cacheCurrentScrollPosition = () => {
         const container = commentsContainerRef.value
-        if (!container || !targetKey) return
-        setCommentScrollPosition(targetKey, container.scrollTop)
+        if (container?.clientHeight) setCommentScrollPosition(target.key, container.scrollTop)
     }
 
     const restoreCommentsScrollIfNeeded = () => {
         if (pendingRestoreScrollTop.value === null) return
 
         const container = commentsContainerRef.value
-        if (!container) return
+        if (!container?.clientHeight) return
 
         const expectedScrollTop = pendingRestoreScrollTop.value
         container.scrollTop = expectedScrollTop
@@ -114,7 +93,7 @@ export function useCommentsPanel({ emit } = {}) {
     }
 
     const shouldAutoLoadMore = () => {
-        if (loading.value || !hasMore.value) return false
+        if (playerStore.widgetState || loading.value || !hasMore.value || pageNo === 1) return false
         return getDistanceToBottom() <= COMMENTS_PREFETCH_PX
     }
 
@@ -138,168 +117,70 @@ export function useCommentsPanel({ emit } = {}) {
         scrollCheckRafId.value = null
     }
 
-    const resolveReplyRootCommentId = (comment, rootCommentId = null) => {
-        const explicitRoot = Number(rootCommentId)
-        if (Number.isFinite(explicitRoot) && explicitRoot > 0) return explicitRoot
-
-        const parentId = Number(comment && comment.parentCommentId)
-        if (Number.isFinite(parentId) && parentId > 0) return parentId
-
-        const selfId = Number(comment && comment.commentId)
-        if (Number.isFinite(selfId) && selfId > 0) return selfId
-
-        return null
-    }
-
-    const isInlineReplyVisible = comment => {
-        if (!replyingTo.value || !comment || !comment.commentId) return false
-        const expectedRootId = resolveReplyRootCommentId(replyingTo.value, replyingTo.value.__rootCommentId)
-        return expectedRootId === comment.commentId
-    }
+    const isInlineReplyVisible = (comment, section) =>
+        replyingTo.value?.section === section && replyingTo.value.rootId === comment.commentId
 
     const getCommentReplyCount = comment => {
         return toPositiveInt(comment && comment.showFloorComment && comment.showFloorComment.replyCount)
     }
 
-    const getFloorCommentKey = comment => {
-        if (!comment || !comment.commentId) return ''
-        return String(comment.commentId)
+    const applyLike = (comment, liked) => {
+        if (!comment || !!comment.liked === liked) return
+        comment.liked = liked
+        comment.likedCount = Math.max(0, (Number(comment.likedCount) || 0) + (liked ? 1 : -1))
     }
 
-    const getFloorState = comment => {
-        const key = getFloorCommentKey(comment)
-        if (!key) return null
-        return floorReplies.value[key] || null
-    }
-
-    const ensureFloorState = comment => {
-        const key = getFloorCommentKey(comment)
-        if (!key) return null
-        if (!floorReplies.value[key]) {
-            floorReplies.value[key] = createFloorState(getCommentReplyCount(comment))
-        }
-        return floorReplies.value[key]
-    }
-
-    const rebuildFloorStates = (preserveExisting = true) => {
-        const previous = preserveExisting ? floorReplies.value || {} : {}
-        const next = {}
-        const mergedComments = [...hotComments.value, ...comments.value]
-
-        for (const comment of mergedComments) {
-            const key = getFloorCommentKey(comment)
-            if (!key) continue
-
-            const replyCount = getCommentReplyCount(comment)
-            const previousState = previous[key]
-
-            if (previousState) {
-                const nextState = {
-                    ...previousState,
-                    total: replyCount > 0 ? replyCount : previousState.total || 0,
-                }
-                if (nextState.total > 0 && nextState.items.length >= nextState.total) {
-                    nextState.hasMore = false
-                }
-                next[key] = nextState
-            } else {
-                next[key] = createFloorState(replyCount)
-            }
-        }
-
-        floorReplies.value = next
-    }
-
-    const mergeFloorItems = (existing = [], incoming = []) => {
-        if (!existing.length) return incoming.slice()
-        if (!incoming.length) return existing.slice()
-
-        const seen = new Set(existing.map(item => item.commentId))
-        const merged = existing.slice()
+    // 同一评论可能同时出现在热门、最新和楼层中，共用对象以同步点赞状态。
+    const appendComments = (list, incoming, seen) => {
+        const previousLength = list.length
         for (const item of incoming) {
-            if (seen.has(item.commentId)) continue
-            merged.push(item)
-            seen.add(item.commentId)
+            if (!item?.commentId) continue
+            const id = String(item.commentId)
+            if (seen.has(id)) continue
+            seen.add(id)
+            let comment = commentsById.get(id)
+            if (!comment) {
+                comment = reactive(item)
+                if (confirmedLikes.has(id)) applyLike(comment, confirmedLikes.get(id))
+                commentsById.set(id, comment)
+            } else if (!comment.showFloorComment && item.showFloorComment) {
+                comment.showFloorComment = item.showFloorComment
+            }
+            list.push(comment)
         }
-        return merged
+        return list.length > previousLength
     }
 
-    const requestCommentList = async params => {
-        if (isDj.value && programId.value) {
-            return getDjProgramCommentsNew({ id: programId.value, ...params })
-        }
-        if (musicCommentId.value) {
-            return getMusicCommentsNew({ id: musicCommentId.value, ...params })
-        }
-        return null
-    }
+    // 按需创建楼层。加载下一页评论无需重建已有楼层或打断其请求。
+    const getFloorState = comment => floorReplies.get(String(comment.commentId))
 
-    const requestCommentFloor = async params => {
-        if (isDj.value && programId.value) {
-            return getDjProgramCommentFloor({ id: programId.value, ...params })
-        }
-        if (musicCommentId.value) {
-            return getMusicCommentFloor({ id: musicCommentId.value, ...params })
-        }
-        return null
-    }
-
-    const loadFloorReplies = async (comment, { forceFirstPage = false } = {}) => {
-        const state = ensureFloorState(comment)
-        if (!state || state.loading) return
-
-        const replyCount = getCommentReplyCount(comment)
-        if (!replyCount && state.items.length === 0) {
-            state.hasMore = false
-            state.total = 0
-            state.expanded = true
-            return
-        }
-
-        const isFirstPage = forceFirstPage || state.items.length === 0
-        if (!isFirstPage && !state.hasMore) return
-
+    const loadFloorReplies = async comment => {
+        const state = getFloorState(comment)
+        if (!state || state.loading || !state.hasMore) return
         state.loading = true
         state.error = ''
-
         try {
             const response = await requestCommentFloor({
+                id: target.id,
                 parentCommentId: comment.commentId,
                 limit: FLOOR_REPLY_LIMIT,
-                time: isFirstPage ? -1 : state.nextTime,
+                time: state.nextTime,
             })
-
-            if (response && response.code === 200) {
-                const data = response.data || {}
-                const incomingItems = Array.isArray(data.comments) ? data.comments : []
-
-                if (isFirstPage) {
-                    state.items = incomingItems
-                } else {
-                    state.items = mergeFloorItems(state.items, incomingItems)
-                }
-
-                const totalCount = Number(data.totalCount)
-                if (Number.isFinite(totalCount) && totalCount >= 0) {
-                    state.total = Math.floor(totalCount)
-                }
-
-                state.hasMore = !!data.hasMore
-
-                const nextTimeValue = Number(data.time)
-                if (Number.isFinite(nextTimeValue) && nextTimeValue >= 0) {
-                    state.nextTime = nextTimeValue
-                }
-
-                if (state.total > 0 && state.items.length >= state.total) {
-                    state.hasMore = false
-                }
-
-                state.expanded = true
-            } else {
+            if (disposed || state !== getFloorState(comment)) return
+            const data = response?.data
+            if (response?.code !== 200 || !Array.isArray(data?.comments)) {
                 state.error = '回复加载失败，点击重试'
+                return
             }
+            const added = appendComments(state.items, data.comments, state.seen)
+            const totalCount = Number(data.totalCount)
+            if (Number.isFinite(totalCount) && totalCount >= 0) state.total = Math.floor(totalCount)
+            const time = Number(data.time)
+            state.hasMore = !!data.hasMore && added && Number.isFinite(time) && time > 0 && time !== state.nextTime
+                && (!state.total || state.items.length < state.total)
+            state.nextTime = time
         } catch (error) {
+            if (disposed || state !== getFloorState(comment)) return
             console.error('获取楼层回复失败:', error)
             state.error = '回复加载失败，点击重试'
         } finally {
@@ -307,129 +188,62 @@ export function useCommentsPanel({ emit } = {}) {
         }
     }
 
-    const toggleFloorReplies = async comment => {
-        const state = ensureFloorState(comment)
-        if (!state) return
-
-        if (state.expanded) {
-            state.expanded = false
+    const toggleFloorReplies = comment => {
+        const state = getFloorState(comment)
+        if (state) {
+            state.expanded = !state.expanded
             return
         }
-
-        if (state.items.length > 0) {
-            state.expanded = true
-            return
-        }
-
-        await loadFloorReplies(comment, { forceFirstPage: true })
+        floorReplies.set(String(comment.commentId), createFloorState(getCommentReplyCount(comment)))
+        return loadFloorReplies(comment)
     }
 
-    const loadMoreFloorReplies = async comment => {
-        const state = ensureFloorState(comment)
-        if (!state || state.loading || !state.hasMore) return
-        await loadFloorReplies(comment)
-    }
-
-    const retryFloorReplies = async comment => {
-        const state = ensureFloorState(comment)
-        if (!state) return
-        state.error = ''
-        await loadFloorReplies(comment, { forceFirstPage: state.items.length === 0 })
-    }
-
-    // 获取评论数据
     const fetchComments = async (reset = false) => {
-        if (loading.value || (!hasMore.value && !reset)) return
-
-        const requestTargetKey = commentTargetKey.value
-        if (!requestTargetKey) return
-
+        if (disposed || (!reset && (loading.value || !hasMore.value))) return
+        const token = ++fetchToken
+        const cursor = reset ? '0' : nextCursor
+        const page = reset ? 1 : pageNo
+        const params = { id: target.id, pageSize: COMMENT_PAGE_SIZE, pageNo: page }
         loading.value = true
-        let fetchSucceeded = false
-
         try {
-            if (reset) {
-                const [latestResult, hotResult] = await Promise.allSettled([
-                    requestCommentList({
-                        sortType: 3,
-                        pageSize: limit.value,
-                        pageNo: 1,
-                        cursor: '0',
-                    }),
-                    requestCommentList({
-                        sortType: 2,
-                        pageSize: limit.value,
-                        pageNo: 1,
-                    }),
-                ])
+            const [latestResult, hotResult] = await Promise.allSettled([
+                requestCommentList({ ...params, sortType: 3, cursor }),
+                reset ? requestCommentList({ ...params, sortType: 2 }) : null,
+            ])
+            if (token !== fetchToken) return
 
-                const latestResponse = latestResult.status === 'fulfilled' ? latestResult.value : null
-                const hotResponse = hotResult.status === 'fulfilled' ? hotResult.value : null
-
-                if (latestResponse && latestResponse.code === 200) {
-                    comments.value = latestResponse.comments || []
-                    total.value = toPositiveInt(latestResponse.total)
-                    hasMore.value = !!latestResponse.hasMore
-                    nextCursor.value = latestResponse.cursor || ''
-                    pageNo.value = 2
-                    fetchSucceeded = true
-                } else {
-                    comments.value = []
-                    total.value = 0
-                    hasMore.value = false
-                    nextCursor.value = ''
-                    pageNo.value = 1
-                }
-
-                if (hotResponse && hotResponse.code === 200) {
-                    hotComments.value = hotResponse.comments || []
-                    fetchSucceeded = true
-                } else {
-                    hotComments.value = []
-                }
-            } else {
-                const latestResponse = await requestCommentList({
-                    sortType: 3,
-                    pageSize: limit.value,
-                    pageNo: pageNo.value,
-                    ...(nextCursor.value ? { cursor: nextCursor.value } : {}),
-                })
-
-                if (latestResponse && latestResponse.code === 200) {
-                    const incoming = latestResponse.comments || []
-                    comments.value.push(...incoming)
-                    total.value = toPositiveInt(latestResponse.total)
-                    hasMore.value = !!latestResponse.hasMore && incoming.length > 0
-                    nextCursor.value = latestResponse.cursor || nextCursor.value
-                    pageNo.value += 1
-                    fetchSucceeded = true
-                }
-            }
-
-            rebuildFloorStates(!reset)
-
-            if (fetchSucceeded) {
-                if (requestTargetKey && typeof emit === 'function') {
-                    emit('total-change', {
-                        targetKey: requestTargetKey,
-                        total: total.value,
-                    })
-                }
-            } else {
+            const latest = latestResult.value?.code === 200 ? latestResult.value : null
+            const hot = hotResult.value?.code === 200 ? hotResult.value : null
+            if (!latest && !hot) {
                 noticeOpen('获取评论失败', 2)
+                return
             }
-        } catch (error) {
-            console.error('获取评论失败:', error)
-            noticeOpen('获取评论失败', 2)
+            if (reset) {
+                commentsById.clear()
+                latestIds.clear()
+                floorReplies.clear()
+                comments.value = []
+                hotComments.value = []
+            }
+            const added = appendComments(comments.value, latest?.comments || [], latestIds)
+            if (hot) appendComments(hotComments.value, hot.comments, new Set())
+            nextCursor = String(latest?.cursor || '')
+            pageNo = page + 1
+            hasMore.value = !!latest?.hasMore && added && !!nextCursor && nextCursor !== cursor
+
+            const count = latest?.data?.totalCount ?? hot?.data?.totalCount
+            if (count != null && Number.isFinite(Number(count))) {
+                total.value = toPositiveInt(count)
+                emit('total-change', { targetKey: target.key, total: total.value })
+            }
         } finally {
-            loading.value = false
+            if (token === fetchToken) loading.value = false
         }
 
-        if (fetchSucceeded) {
-            await nextTick()
-            restoreCommentsScrollIfNeeded()
-            tryAutoLoadMore()
-        }
+        await nextTick()
+        if (token !== fetchToken) return
+        restoreCommentsScrollIfNeeded()
+        tryAutoLoadMore()
     }
 
     // 发送评论
@@ -445,18 +259,19 @@ export function useCommentsPanel({ emit } = {}) {
 
         try {
             let response = null
-            if (isDj.value && programId.value) {
-                response = await postDjProgramComment(programId.value, newComment.value.trim(), replyingTo.value ? replyingTo.value.commentId : null)
+            if (isDj) {
+                response = await postDjProgramComment(target.id, newComment.value.trim(), replyingTo.value ? replyingTo.value.commentId : null)
             } else {
                 const params = {
-                    id: musicCommentId.value,
+                    id: target.id,
                     content: newComment.value.trim(),
                 }
                 if (replyingTo.value) params.commentId = replyingTo.value.commentId
                 response = await postMusicComment(params)
             }
 
-            if (response && response.code === 200) {
+            if (disposed) return
+            if (response?.code === 200) {
                 noticeOpen('评论发送成功', 2)
                 newComment.value = ''
                 replyingTo.value = null
@@ -466,6 +281,7 @@ export function useCommentsPanel({ emit } = {}) {
                 noticeOpen('评论发送失败', 2)
             }
         } catch (error) {
+            if (disposed) return
             console.error('发送评论失败:', error)
             noticeOpen('评论发送失败', 2)
         } finally {
@@ -480,51 +296,55 @@ export function useCommentsPanel({ emit } = {}) {
             return
         }
 
+        const cid = comment?.commentId
+        if (!cid) return
+        const likeKey = String(cid)
+        if (likingCommentIds.has(likeKey)) return
+        likingCommentIds.add(likeKey)
+        const liked = !comment.liked
+
         try {
             let response = null
-            if (isDj.value && programId.value) {
-                response = await likeDjProgramComment(programId.value, comment.commentId, !comment.liked)
+            if (isDj) {
+                response = await likeDjProgramComment(target.id, cid, liked)
             } else {
-                response = await likeMusicComment({ id: musicCommentId.value, cid: comment.commentId, t: comment.liked ? 0 : 1 })
+                response = await likeMusicComment({ id: target.id, cid, t: liked ? 1 : 0 })
             }
 
-            if (response && response.code === 200) {
-                comment.liked = !comment.liked
-                const currentCount = Number(comment.likedCount) || 0
-                const nextCount = currentCount + (comment.liked ? 1 : -1)
-                comment.likedCount = nextCount > 0 ? nextCount : 0
+            if (disposed) return
+            if (response?.code === 200) {
+                // 发送评论会刷新列表，成功回执可能早于或晚于刷新结果。
+                confirmedLikes.set(likeKey, liked)
+                applyLike(commentsById.get(likeKey), liked)
+            } else {
+                noticeOpen('操作失败', 2)
             }
         } catch (error) {
+            if (disposed) return
             console.error('点赞失败:', error)
             noticeOpen('操作失败', 2)
+        } finally {
+            likingCommentIds.delete(likeKey)
         }
     }
 
     // 回复评论
-    const toggleReply = (comment, rootCommentId = null) => {
-        const rootId = resolveReplyRootCommentId(comment, rootCommentId)
-        if (!rootId) return
-
-        if (replyingTo.value && replyingTo.value.commentId === comment.commentId && resolveReplyRootCommentId(replyingTo.value, replyingTo.value.__rootCommentId) === rootId) {
-            // 如果点击的是当前正在回复的评论，则取消回复
+    const toggleReply = (comment, section, rootId = comment.commentId) => {
+        if (submitting.value) return
+        const current = replyingTo.value
+        if (current?.section === section && current.rootId === rootId && current.commentId === comment.commentId) {
             cancelReply()
-        } else {
-            // 否则开始回复这个评论
-            replyingTo.value = {
-                ...comment,
-                __rootCommentId: rootId,
-            }
-            newComment.value = `@${getUserName(comment.user)} `
-            // 使用nextTick确保DOM更新后再聚焦
-            nextTick(() => {
-                // 聚焦到回复输入框
-                const textarea = document.querySelector('.reply-textarea')
-                if (textarea) {
-                    textarea.focus()
-                    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
-                }
-            })
+            return
         }
+        replyingTo.value = { section, rootId, commentId: comment.commentId, user: comment.user }
+        newComment.value = `@${getUserName(comment.user)} `
+        nextTick(() => {
+            const textarea = commentsContainerRef.value?.querySelector('.reply-textarea')
+            if (textarea) {
+                textarea.focus()
+                textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+            }
+        })
     }
 
     // 取消回复
@@ -546,54 +366,29 @@ export function useCommentsPanel({ emit } = {}) {
 
     const formatTime = formatCommentTime
 
-    // 监听歌曲/节目变化，切换时重置滚动到顶部
-    watch(
-        commentTargetKey,
-        (target, previousTarget) => {
-            if (!target) {
-                comments.value = []
-                hotComments.value = []
-                floorReplies.value = {}
-                total.value = 0
-                hasMore.value = false
-                nextCursor.value = '0'
-                pageNo.value = 1
-                return
-            }
-
-            const lastCommentTarget = getLastCommentTargetKey()
-            const switchedWhileCommentsClosed = !previousTarget && !!lastCommentTarget && lastCommentTarget !== target
-
-            if (previousTarget) {
-                cacheCurrentScrollPosition(previousTarget)
-            }
-
-            if (previousTarget || switchedWhileCommentsClosed) {
-                pendingRestoreScrollTop.value = null
-                resetCommentsScroll()
-            } else {
-                const cachedScrollTop = getCommentScrollPosition(target)
-                pendingRestoreScrollTop.value = typeof cachedScrollTop === 'number' && cachedScrollTop > 0 ? cachedScrollTop : null
-                if (pendingRestoreScrollTop.value === null) {
-                    resetCommentsScroll()
-                }
-            }
-
-            setLastCommentTargetKey(target)
-            fetchComments(true)
-        },
-        { immediate: true }
-    )
-
-    onMounted(() => {
-        nextTick(() => {
-            tryAutoLoadMore()
-        })
+    // 播放器由 v-show 收起，隐藏时高度为零，不能据此判定已经滚到底部。
+    const resumeComments = () => {
+        if (disposed || playerStore.widgetState || loading.value) return
+        if (pageNo === 1) return fetchComments(true)
+        restoreCommentsScrollIfNeeded()
+        tryAutoLoadMore()
+    }
+    watch(() => playerStore.widgetState, hidden => {
+        if (!hidden) nextTick(resumeComments)
     })
 
-    onUnmounted(() => {
+    onMounted(() => {
+        if (getLastCommentTargetKey() === target.key) {
+            pendingRestoreScrollTop.value = getCommentScrollPosition(target.key) || null
+        }
+        setLastCommentTargetKey(target.key)
+        resumeComments()
+    })
+
+    onBeforeUnmount(() => {
+        disposed = true
+        fetchToken += 1
         cacheCurrentScrollPosition()
-        setLastCommentTargetKey(commentTargetKey.value)
         clearScrollCheckRaf()
     })
 
@@ -615,8 +410,7 @@ export function useCommentsPanel({ emit } = {}) {
         getCommentReplyCount,
         getFloorState,
         toggleFloorReplies,
-        loadMoreFloorReplies,
-        retryFloorReplies,
+        loadFloorReplies,
         submitComment,
         toggleLikeComment,
         toggleReply,

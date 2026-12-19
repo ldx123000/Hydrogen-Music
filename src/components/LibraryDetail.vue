@@ -335,8 +335,12 @@ onBeforeRouteLeave((to, from, next) => {
         clearPendingScrollPolicy();
     }
     if (to.name == 'mymusic') {
-        if (!isLogin()) router.push('/login');
         libraryInfo.value = null;
+        if (!isLogin()) {
+            libraryTypeCheck('login');
+            next('/login');
+            return;
+        }
     }
     libraryTypeCheck(to.name);
     next();
@@ -408,82 +412,53 @@ const changeType = type => {
     artistPageType.value = type;
 };
 
-//歌单、专辑、歌手的收藏(极其降智的写法,主要问题是接口缓存的问题,使用时间戳请求数据后他不会自己更新最新缓存，所以设置了2分钟的无缓存时间)
-const subHandle = id => {
-    let type1 = null;
-    let type2 = null;
-    if (!isAlbum.value && !isSinger.value) {
-        (type1 = 0), (type2 = 1);
-    }
-    if (isAlbum.value) {
-        scheduleAlbumSublistCacheInvalidation();
-        (type1 = 1), (type2 = 0);
-    }
-    if (isSinger.value) {
-        (type1 = 1), (type2 = 1);
-        scheduleArtistSublistCacheInvalidation();
-    }
-
-    if (libraryInfo.value.followed) {
-        libraryInfo.value.followed = false;
-        if (listType1.value == type1 && listType2.value == type2)
-            libraryList.value.splice(
-                (libraryList.value || []).findIndex(item => item.id === id),
-                1
-            );
-        return;
-    }
-    if (!libraryInfo.value.followed) {
-        libraryInfo.value.followed = true;
-        if (listType1.value == type1 && listType2.value == type2) libraryList.value.unshift(libraryInfo.value);
-        return;
-    }
+//歌单、专辑、歌手的收藏
+const subscriptions = {
+    playlist: { request: subPlaylist, cancel: 2, section: 0, tab: 1, list: 'playlistUserSub' },
+    album: { request: subAlbum, cancel: 0, section: 1, tab: 0, list: 'libraryListAlbum', invalidate: scheduleAlbumSublistCacheInvalidation },
+    artist: { request: subArtist, cancel: 0, section: 1, tab: 1, list: 'libraryListAritist', invalidate: scheduleArtistSublistCacheInvalidation },
 };
 
-const librarySub = id => {
-    let params = {
-        id: id,
-        t: libraryInfo.value.followed ? 0 : 1,
-        timestamp: Date.now(),
-    };
-    if (isSinger.value) {
-        subArtist(params).then(result => {
-            if (result.code == 200) {
-                subHandle(id);
-                if (params.t == 1) noticeOpen('收藏成功', 2);
-                else noticeOpen('已取消收藏', 2);
-            } else {
-                noticeOpen('收藏/取消收藏失败', 2);
-            }
-        });
+const librarySub = async id => {
+    const info = libraryInfo.value;
+    if (!info || info.id != id) return;
+    const type = isSinger.value ? 'artist' : isAlbum.value ? 'album' : 'playlist';
+    const key = `${type}:${id}`;
+    const pending = libraryStore.pendingSubscriptions;
+    if (pending.has(key)) return;
+
+    const follow = !info.followed;
+    const subscription = subscriptions[type];
+    pending.add(key);
+    let result;
+    try {
+        result = await subscription.request({ id, t: follow ? 1 : subscription.cancel, timestamp: Date.now() });
+    } catch {
+        if (pending === libraryStore.pendingSubscriptions) noticeOpen('收藏/取消收藏失败', 2);
+        return;
+    } finally {
+        pending.delete(key);
     }
-    if (isAlbum.value) {
-        subAlbum(params).then(result => {
-            if (result.code == 200) {
-                subHandle(id);
-                if (params.t == 1) noticeOpen('收藏成功', 2);
-                else noticeOpen('已取消收藏', 2);
-            } else {
-                noticeOpen('收藏/取消收藏失败', 2);
-            }
-        });
+    if (pending !== libraryStore.pendingSubscriptions) return;
+    if (result?.code != 200) {
+        noticeOpen('收藏/取消收藏失败', 2);
+        return;
     }
-    if (!isAlbum.value && !isSinger.value) {
-        let params = {
-            id: id,
-            t: libraryInfo.value.followed ? 2 : 1,
-            timestamp: Date.now(),
-        };
-        subPlaylist(params).then(result => {
-            if (result.code == 200) {
-                subHandle(id);
-                if (params.t == 1) noticeOpen('收藏成功', 2);
-                else noticeOpen('已取消收藏', 2);
-            } else {
-                noticeOpen('收藏/取消收藏失败', 2);
-            }
-        });
+
+    subscription.invalidate?.();
+    const current = libraryStore.libraryDetailKey === key && libraryInfo.value?.id == id ? libraryInfo.value : info;
+    current.followed = follow;
+    if (type === 'playlist') current.subscribed = follow;
+
+    const active = listType1.value == subscription.section && listType2.value == subscription.tab;
+    const saved = libraryStore[subscription.list];
+    for (const list of new Set([saved, active ? libraryList.value : null])) {
+        if (!Array.isArray(list)) continue;
+        const index = list.findIndex(item => item.id == id);
+        if (follow && index === -1) list.unshift(current);
+        if (!follow && index !== -1) list.splice(index, 1);
     }
+    noticeOpen(follow ? '收藏成功' : '已取消收藏', 2);
 };
 
 //查看并跳转歌手页面
@@ -614,7 +589,7 @@ const onAfterLeave = () => (introduceDetailShowDelay.value = false);
                         <span class="introduce-num" v-if="isSinger">{{ libraryInfo.musicSize }}首歌 · {{ libraryInfo.albumSize }}张专辑 · {{ libraryInfo.mvSize }}个MV</span>
                         <div class="library-operation">
                             <template v-if="isLogin()">
-                                <div class="operation-collection operation-item" v-show="(playlistUserCreated || []).findIndex(song => song.id == libraryInfo.id) == -1" @click="librarySub(libraryInfo.id)">
+                                <div class="operation-collection operation-item" v-show="!isPlaylistRoute || !playlistUserCreated?.some(song => song.id == libraryInfo.id)" @click="librarySub(libraryInfo.id)">
                                     <svg
                                         v-show="!libraryInfo.followed"
                                         t="1669112450805"

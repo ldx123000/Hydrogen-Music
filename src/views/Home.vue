@@ -23,7 +23,9 @@ const headerOffset = ref(0)
 let headerResizeObserver
 let headerSearchBaseWidth
 let headerMotionFrame
+let headerMotionTimeout
 let headerMotionElement
+let isUnmounted = false
 
 const toSettings = () => {
     router.push('/settings')
@@ -76,7 +78,8 @@ const computeTrackerLeft = () => {
         if (!container.getClientRects().length || !el.getClientRects().length) return
 
         const tracker = container.querySelector('.router-tracker')
-        const trackWidth = parseFloat(getComputedStyle(tracker).width)
+        if (!tracker) return
+        const trackWidth = parseFloat(getComputedStyle(tracker).width) || 0
         // 优先使用 offset 以获得更稳定的定位（避免子像素与变换影响）
         let left
         if (el.offsetParent === container || el.offsetParent === container.offsetParent) {
@@ -96,23 +99,27 @@ const computeTrackerLeft = () => {
 
 const updateTracker = () => {
     nextTick(() => {
+        if (isUnmounted) return
         computeTrackerLeft()
         // 在下一帧再次校准，避免字体加载/过渡导致的轻微偏移
-        requestAnimationFrame(() => computeTrackerLeft())
+        requestAnimationFrame(() => {
+            if (!isUnmounted) computeTrackerLeft()
+        })
     })
 }
 
 const computeHeaderOffset = () => {
+    if (isUnmounted) return
     const container = routerContainer.value
     const rightGroup = container?.querySelector('.header-router-right')
-    if (!container?.getClientRects().length || !rightGroup?.getClientRects().length) return
+    const homeContent = document.querySelector('.home-content')
+    if (!container?.getClientRects().length || !rightGroup?.getClientRects().length || !homeContent) return
 
     const groupWidth = Math.max(container.offsetWidth, rightGroup.offsetLeft + rightGroup.offsetWidth)
 
-    const homeContent = document.querySelector('.home-content')
     const contentStyle = getComputedStyle(homeContent)
-    const contentLeftInset = parseFloat(contentStyle.paddingLeft)
-    const contentRightInset = parseFloat(contentStyle.paddingRight)
+    const contentLeftInset = parseFloat(contentStyle.paddingLeft) || 0
+    const contentRightInset = parseFloat(contentStyle.paddingRight) || 0
     const search = document.querySelector('.globalWidget .widget-search')
     const searchRect = search?.getClientRects().length ? search.getBoundingClientRect() : null
     if (search?.offsetWidth > 0 && (headerSearchBaseWidth == null || search.offsetWidth < headerSearchBaseWidth)) {
@@ -122,7 +129,8 @@ const computeHeaderOffset = () => {
         .map(selector => document.querySelector(selector))
         .filter(element => element?.getClientRects().length)
         .map(element => element.getBoundingClientRect())
-    const navGap = parseFloat(getComputedStyle(container.querySelector('.primary-nav')).columnGap)
+    const primaryNav = container.querySelector('.primary-nav')
+    const navGap = primaryNav ? parseFloat(getComputedStyle(primaryNav).columnGap) || 0 : 0
     const leftEdge = Math.max(contentLeftInset, ...leftRects.map(rect => rect.right))
     const leftBoundary = leftEdge + navGap
     const contentRightBoundary = window.innerWidth - contentRightInset
@@ -133,10 +141,12 @@ const computeHeaderOffset = () => {
     let searchShift = 0
     if (searchRect && headerSearchBaseWidth != null) {
         const visualizer = document.querySelector('.globalWidget .widget-visualizer')
-        const visualizerGap = parseFloat(getComputedStyle(visualizer).marginLeft) || 0
-        const restingTransform = -(visualizer.offsetWidth + visualizerGap)
-        const currentTransform = new DOMMatrixReadOnly(getComputedStyle(search).transform).m41
-        searchShift = Math.max(0, currentTransform - restingTransform) + Math.max(0, search.offsetWidth - headerSearchBaseWidth)
+        if (visualizer) {
+            const visualizerGap = parseFloat(getComputedStyle(visualizer).marginLeft) || 0
+            const restingTransform = -(visualizer.offsetWidth + visualizerGap)
+            const currentTransform = new DOMMatrixReadOnly(getComputedStyle(search).transform).m41
+            searchShift = Math.max(0, currentTransform - restingTransform) + Math.max(0, search.offsetWidth - headerSearchBaseWidth)
+        }
     }
     const responsiveLeft = centeredLeft + searchShift
     const targetLeft = Math.min(Math.max(leftBoundary, responsiveLeft), rightBoundary - groupWidth)
@@ -144,23 +154,37 @@ const computeHeaderOffset = () => {
 }
 
 const updateHeaderOffset = () => {
-    nextTick(() => requestAnimationFrame(() => computeHeaderOffset()))
+    nextTick(() => requestAnimationFrame(() => {
+        if (!isUnmounted) computeHeaderOffset()
+    }))
 }
 
 const stopHeaderMotion = () => {
+    if (headerMotionTimeout) {
+        clearTimeout(headerMotionTimeout)
+        headerMotionTimeout = null
+    }
     if (!headerMotionFrame) return
     cancelAnimationFrame(headerMotionFrame)
     headerMotionFrame = 0
 }
 
 const updateHeaderDuringMotion = () => {
+    if (isUnmounted) {
+        stopHeaderMotion()
+        return
+    }
     computeHeaderOffset()
     headerMotionFrame = requestAnimationFrame(updateHeaderDuringMotion)
 }
 
 const startHeaderMotion = event => {
-    if (!playerStore.widgetState || event.target !== headerMotionElement || event.propertyName !== 'transform' || headerMotionFrame) return
+    if (isUnmounted || !playerStore.widgetState || event.target !== headerMotionElement || event.propertyName !== 'transform' || headerMotionFrame) return
     headerMotionFrame = requestAnimationFrame(updateHeaderDuringMotion)
+    // 兜底停止计时器，防止过渡元素隐藏/销毁时未触发 transitionend 导致 rAF 持续空转
+    headerMotionTimeout = setTimeout(() => {
+        stopHeaderMotion()
+    }, 1500)
 }
 
 const finishHeaderMotion = event => {
@@ -189,6 +213,7 @@ const updateHeaderLayout = () => {
 
 const observeHeaderLayout = () => {
     nextTick(() => {
+        if (isUnmounted || !headerResizeObserver) return
         const container = routerContainer.value
         const homeContent = document.querySelector('.home-content')
         const search = document.querySelector('.globalWidget .widget-search')
@@ -209,6 +234,7 @@ const observeHeaderLayout = () => {
 }
 
 onMounted(() => {
+    isUnmounted = false
     headerResizeObserver = new ResizeObserver(updateHeaderLayout)
     observeHeaderLayout()
     window.addEventListener('resize', updateHeaderLayout)
@@ -217,9 +243,11 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+    isUnmounted = true
     window.removeEventListener('resize', updateHeaderLayout)
     window.removeEventListener('focus', updateHeaderLayout)
-    headerResizeObserver.disconnect()
+    headerResizeObserver?.disconnect()
+    headerResizeObserver = null
     observeHeaderMotion(null)
 })
 

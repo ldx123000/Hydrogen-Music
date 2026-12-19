@@ -169,6 +169,11 @@ export function createPlaylist(params) {
   });
 }
 
+// /playlist/tracks 可能用 status 200 包装业务错误。
+export function isPlaylistTrackOperationSuccess(result) {
+  return (result?.body?.code ?? result?.code ?? result?.status) === 200;
+}
+
 /**
  * 必选参数 :
  * op: 从歌单增加单曲为 add, 删除为 del

@@ -11,8 +11,7 @@
   const { listType1, listType2 } = storeToRefs(libraryStore)
   const props = defineProps(['folderlist', 'classifylist', 'type'])
   const openChildren = (item) => {
-    if(item.show) item.show = false
-    else item.show = true
+    item.show = !item.show
   }
   const showFiles = (item) => {
     if (isSelectedFolder(item)) {
@@ -51,7 +50,7 @@
             </div>
           </div>
           <Transition name="children">
-            <div class="children-folder" v-if="item.children.length != 0" v-show="item.show">
+            <div class="children-folder" v-if="item.show && item.children.length">
               <ChildrenFolder :folderChildren="item.children" :type="props.type"></ChildrenFolder>
             </div>
           </Transition>

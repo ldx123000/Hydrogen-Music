@@ -2,40 +2,27 @@ const { ipcMain } = require('electron')
 const { prepareDownloadDestination, writeLyricFileIfNeeded } = require('./downloadFiles')
 const { buildDownloadLyrics } = require('./downloadLyrics')
 const axios = require('axios')
-const Store = require('electron-store').default
 const path = require('path')
 const { spawn } = require('child_process')
-const ffmpegPath = require('./ffmpeg')
-const { isHttpUrl, isPrivateNetworkHost, parseUrlSafely } = require('./ipcHelpers')
+const { parseFile, updateFile } = require('music-metadata')
+const {
+  getImageMime,
+  getImageMimeByPath,
+  isHttpUrl,
+  isPrivateNetworkHost,
+  parseUrlSafely,
+  toZeroCopyBuffer,
+} = require('./ipcHelpers')
 const { writeMp3DownloadTags } = require('./downloadTags')
+const { getMainWindow, sendToMainWindow, setMainWindowProgress } = require('./mainWindowBridge')
+const { getSharedSettingsStore } = require('./settingsStore')
 
 const COVER_TRANSCODE_TIMEOUT_MS = 10000
 
 const moduleState = {
   initialized: false,
-  win: null,
   isClose: false,
   download: null,
-}
-
-function getActiveWindow() {
-  return moduleState.win
-}
-
-function sendToRenderer(channel, payload) {
-  const win = getActiveWindow()
-  if (!win || win.isDestroyed?.()) return
-  if (!win.webContents || win.webContents.isDestroyed?.()) return
-  if (typeof payload === 'undefined') win.webContents.send(channel)
-  else win.webContents.send(channel, payload)
-}
-
-function updateWindowProgress(progress) {
-  const win = getActiveWindow()
-  if (!win || win.isDestroyed?.()) return
-  try {
-    win.setProgressBar(progress)
-  } catch (_) {}
 }
 
 function inferCoverImageMime(buffer, contentType = '', sourceUrl = '') {
@@ -44,20 +31,24 @@ function inferCoverImageMime(buffer, contentType = '', sourceUrl = '') {
     return headerMime === 'image/jpg' ? 'image/jpeg' : headerMime
   }
 
-  const buf = Buffer.from(buffer || [])
+  const buf = toZeroCopyBuffer(buffer)
   if (buf.length > 12 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) return 'image/png'
   if (buf.length > 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg'
   if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
 
   const lowerUrl = String(sourceUrl || '').split('?')[0].toLowerCase()
-  if (lowerUrl.endsWith('.png')) return 'image/png'
-  if (lowerUrl.endsWith('.jpg') || lowerUrl.endsWith('.jpeg')) return 'image/jpeg'
-  if (lowerUrl.endsWith('.webp')) return 'image/webp'
-
-  return ''
+  if (/\.(png|jpe?g|webp)$/.test(lowerUrl)) return getImageMimeByPath(lowerUrl)
+  return headerMime.startsWith('image/') ? getImageMime(headerMime, buf) : ''
 }
 
 function convertCoverWithFfmpeg(buffer) {
+  let ffmpegPath
+  try {
+    ffmpegPath = require('./ffmpeg')
+  } catch (error) {
+    return Promise.reject(error)
+  }
+
   return new Promise((resolve, reject) => {
     const child = spawn(ffmpegPath, [
       '-hide_banner',
@@ -69,6 +60,7 @@ function convertCoverWithFfmpeg(buffer) {
       'pipe:1',
     ], {
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     })
     const stdoutChunks = []
     const stderrChunks = []
@@ -195,7 +187,6 @@ async function finalizeDownloadMetadata(item, context) {
       tagPatch.comments = [{ language: 'XXX', text: 'Hydrogen Music' }]
       await writeMp3DownloadTags(audioPath, tagPatch)
     } else if (extLower === '.flac') {
-      const { parseFile, updateFile } = await import('music-metadata')
       if (tagPatch.picture) {
         const metadata = await parseFile(audioPath)
         tagPatch.picture.push(...(metadata.common?.picture || []).filter(picture => picture.type !== 'Cover (front)'))
@@ -207,19 +198,20 @@ async function finalizeDownloadMetadata(item, context) {
   }
 }
 
-module.exports = function registerMusicDownload(win) {
-  moduleState.win = win
-
+module.exports = function registerMusicDownload(win, settingsStore = getSharedSettingsStore()) {
   if (moduleState.initialized) return
   moduleState.initialized = true
-  const settingsStore = new Store({ name: 'settings' })
+
+  const pendingDownloads = new Set()
+  let downloadSerial = 0
 
   // 同一时刻只处理队首。准备路径和 Chromium 创建下载项期间也能暂停或取消。
-  function finish(error) {
+  function finish(error, task) {
+    if (moduleState.download !== task) return
     moduleState.download = null
-    updateWindowProgress(-1)
-    if (error) sendToRenderer('download-error', error)
-    if (!moduleState.isClose) sendToRenderer('download-next')
+    setMainWindowProgress(-1)
+    if (error) sendToMainWindow('download-error', error)
+    if (!moduleState.isClose) sendToMainWindow('download-next')
   }
 
   ipcMain.on('download-resume', () => {
@@ -229,11 +221,12 @@ module.exports = function registerMusicDownload(win) {
     task.item?.resume()
   })
 
-  function cancel() {
-    const task = moduleState.download
+  function cancel(task = moduleState.download) {
     if (!task) return
     task.cancelled = true
-    task.item?.cancel()
+    if (task.item) task.item.cancel()
+    // 等待路径或响应头时还没有 DownloadItem，不应让已取消的请求阻塞下一首。
+    else if (!task.url || pendingDownloads.has(task.url)) finish(null, task)
   }
 
   ipcMain.on('download-pause', (_event, close) => {
@@ -246,13 +239,18 @@ module.exports = function registerMusicDownload(win) {
     task.paused = true
     task.item?.pause()
   })
-  ipcMain.on('download-cancel', cancel)
+  ipcMain.on('download-cancel', () => cancel())
 
   ipcMain.on('download', async (_event, args = {}) => {
+    moduleState.isClose = false
+    const previous = moduleState.download
+    moduleState.download = null
+    cancel(previous)
+
     const parsedDownloadUrl = parseSafeRemoteUrl(args.url)
-    if (!parsedDownloadUrl) return finish('invalidDownloadUrl')
+    if (!parsedDownloadUrl) return finish('invalidDownloadUrl', null)
     const local = settingsStore.get('settings.local')
-    if (!local?.downloadFolder) return finish('noSavePath')
+    if (!local?.downloadFolder) return finish('noSavePath', null)
 
     const task = {
       saveLyricFile: local.downloadSaveLyricFile,
@@ -267,28 +265,38 @@ module.exports = function registerMusicDownload(win) {
       task.resolvedSavePath = await prepareDownloadDestination(args, local)
     } catch (error) {
       console.error('无法创建下载路径:', error)
-      return finish('downloadPathUnavailable')
+      return finish('downloadPathUnavailable', task)
     }
-    if (task.cancelled) return finish()
-    const activeWin = getActiveWindow()
-    if (!activeWin || activeWin.isDestroyed?.() || activeWin.webContents.isDestroyed?.()) {
-      return finish('downloadWindowUnavailable')
+    if (task.cancelled || moduleState.download !== task) return finish(null, task)
+    const activeWin = getMainWindow()
+    if (!activeWin || activeWin.webContents.isDestroyed?.()) {
+      return finish('downloadWindowUnavailable', task)
     }
 
+    // 同地址立即重试时，用不会发给服务器的 URL 片段区分仍在等待响应的旧请求。
+    while (pendingDownloads.has(parsedDownloadUrl.href)) {
+      parsedDownloadUrl.hash = `hm-download-${++downloadSerial}`
+    }
+    task.url = parsedDownloadUrl.href
+    pendingDownloads.add(task.url)
     try {
-      activeWin.webContents.downloadURL(parsedDownloadUrl.toString())
+      activeWin.webContents.downloadURL(task.url)
     } catch (error) {
+      pendingDownloads.delete(task.url)
       console.error('无法启动下载:', error)
-      finish('downloadStartFailed')
+      finish('downloadStartFailed', task)
     }
   })
 
   win.webContents.session.on('will-download', (event, item) => {
+    // 重定向后仍按初始地址匹配，迟到的旧下载不能占用新任务的保存路径。
+    if (!pendingDownloads.size) return
+    const [url] = item.getURLChain()
+    if (!pendingDownloads.delete(url)) return
     const task = moduleState.download
-    if (!task?.resolvedSavePath || task.item) return
-    if (task.cancelled) {
+    if (task?.url !== url) {
       event.preventDefault()
-      return finish()
+      return
     }
     task.item = item
     item.setSavePath(task.resolvedSavePath)
@@ -304,8 +312,8 @@ module.exports = function registerMusicDownload(win) {
       const progress = total > 0 ? Math.round(item.getReceivedBytes() / total * 100) : 0
       if (progress === lastProgress) return
       lastProgress = progress
-      updateWindowProgress(progress / 100)
-      sendToRenderer('download-progress', progress)
+      setMainWindowProgress(progress / 100)
+      sendToMainWindow('download-progress', progress)
     })
 
     item.once('done', async (_doneEvent, state) => {
@@ -318,7 +326,8 @@ module.exports = function registerMusicDownload(win) {
           console.warn('处理下载元数据失败:', error)
         }
       }
-      finish(state === 'interrupted' ? 'downloadInterrupted' : null)
+      const failed = state !== 'completed' && !task.cancelled
+      finish(failed ? 'downloadInterrupted' : null, task)
     })
     if (task.paused) item.pause()
   })

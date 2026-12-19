@@ -1,11 +1,11 @@
-const { timeTag, timeTagMs, metadataLine, formatTime } = require('../shared/lrc.mjs')
+const { getLyricTracks, lyricLineBreak, timeTag, timeTagMs, metadataLine, formatTime } = require('../shared/lrc.mjs')
 
 function buildDownloadLyrics({ lyrics, fileName, artists, album }) {
   const timeline = new Map()
   const prelude = []
   function addLines(text, beforeFirstTag) {
     if (typeof text !== 'string') return
-    for (const raw of text.split(/\r?\n/)) {
+    for (const raw of text.split(lyricLineBreak)) {
       const tags = [...raw.matchAll(timeTag)]
       if (!tags.length) {
         if (beforeFirstTag && raw.trim() && !metadataLine.test(raw)) prelude.push(raw.trim())
@@ -21,9 +21,10 @@ function buildDownloadLyrics({ lyrics, fileName, artists, album }) {
       }
     }
   }
-  addLines(lyrics.lrc, true)
-  addLines(lyrics.tlyric, false)
-  addLines(lyrics.romalrc, false)
+  const { original, translation, romanization } = getLyricTracks(lyrics)
+  addLines(original, true)
+  addLines(translation, false)
+  addLines(romanization, false)
 
   const lines = []
   if (fileName) lines.push('[ti:' + fileName + ']')

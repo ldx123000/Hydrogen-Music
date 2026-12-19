@@ -9,14 +9,14 @@ function checkSongPlayable(song, loggedIn, privilege = song?.privilege) {
     playable: true,
     reason: ''
   }
-  if (song?.privilege?.pl > 0)
+  if (privilege?.pl > 0)
     return status
 
   if (song.fee === 1 || privilege?.fee === 1) {
     status.vipOnly = true
 
-    // 修正VIP判断条件：vipType不等于0就是VIP
-    if (!(loggedIn() && userStore.vipType !== 0)) {
+    const vipType = userStore.user?.vipType
+    if (!loggedIn() || Number(vipType) === 0) {
       status.playable = false
       status.reason = '仅限 VIP 会员'
     }

@@ -1,7 +1,7 @@
 <script setup>
   import { ref, watch, watchPostEffect } from 'vue'
   import { useRouter } from 'vue-router'
-  import { createPlaylist, updatePlaylist, deletePlaylist } from '../api/playlist'
+  import { createPlaylist, updatePlaylist, deletePlaylist, isPlaylistTrackOperationSuccess } from '../api/playlist'
   import { addToNext, addToNextLocal } from '../utils/player/lazy'
   import { noticeOpen } from '../utils/dialog';
   import { useLibraryStore } from '../store/libraryStore';
@@ -9,17 +9,14 @@
   import { useOtherStore } from '../store/otherStore';
   import { usePlayerStore } from '../store/playerStore'
   import { useUserStore } from '../store/userStore';
-  import { getLikelist, getUserPlaylistCount, getUserPlaylist } from '../api/user'
   import { schedulePlaylistCacheInvalidation } from '../utils/cacheInvalidation'
   import { copyToClipboard } from '../utils/clipboard'
-  import { storeToRefs } from 'pinia';
   const router = useRouter()
   const libraryStore = useLibraryStore()
   const localStore = useLocalStore()
   const otherStore = useOtherStore()
   const playerStore = usePlayerStore()
   const userStore = useUserStore()
-  const { librarySongs, listType1, listType2 } = storeToRefs(libraryStore)
   const menu = ref(null)
 
   watchPostEffect(() => {
@@ -34,12 +31,15 @@
   const createActive = ref(false)
   const justNewPlaylist = ref(false)
   const newPlaylistTitle = ref(null)
+  const pendingEdits = new Set()
+  let creatingPlaylist = false
 
-  const isPlaylistUpdateSuccess = result => !!(result && (
-    (result.status === 200 && result.body && result.body.code === 200) ||
-    result.code === 200 ||
-    result.status === 200
-  ))
+  watch(() => userStore.user?.userId, () => {
+    newPlaylistTitle.value = null
+    createActive.value = false
+    justNewPlaylist.value = false
+    isPrivacy.value = false
+  })
 
   const getPlaylistDisplayName = playlist => {
     const rawName = playlist?.name ?? playlist?.title ?? ''
@@ -58,6 +58,7 @@
       return {
         id: playlistTarget.id,
         name: getPlaylistDisplayName(playlistTarget),
+        specialType: playlistTarget.specialType,
       }
     }
 
@@ -65,29 +66,14 @@
     return {
       id: playlistTarget,
       name: matchedPlaylist ? getPlaylistDisplayName(matchedPlaylist) : '歌单',
+      specialType: matchedPlaylist?.specialType,
     }
   }
 
   // 确保在打开“添加到歌单”弹窗时，已加载用户歌单列表
   const ensureUserPlaylistsLoaded = async () => {
     try {
-      // 仅在已登录且还未加载过时拉取
-      if (!userStore.user || !userStore.user.userId) return
-      if (Array.isArray(libraryStore.playlistUserCreated) && libraryStore.playlistUserCreated.length > 0) return
-
-      const count = await getUserPlaylistCount()
-      libraryStore.updateUserPlaylistCount(count)
-
-      const params = {
-        uid: userStore.user.userId,
-        limit: 500,
-        offset: 0,
-        timestamp: Date.now(),
-      }
-      const list = await getUserPlaylist(params)
-      if (list && Array.isArray(list.playlist)) {
-        libraryStore.updateUserPlaylist(list.playlist)
-      }
+      await libraryStore.loadPlaylistOverview({ reuse: true })
     } catch (e) {
       // 静默失败，弹窗仍可显示，后续可再次尝试
       console.error('加载用户歌单失败:', e)
@@ -106,106 +92,67 @@
     otherStore.addPlaylistShow = true
   }
 
-  const deleteFromPlaylist = async () => {
-    let params = {
-      op: 'del',
-      pid: otherStore.selectedPlaylist.id,
-      tracks: otherStore.selectedItem.id
-    }
-    
-    try {
-      const result = await updatePlaylist(params)
-      
-      // 根据实际返回格式判断成功
-      const isSuccess = isPlaylistUpdateSuccess(result)
-      
-      if(isSuccess) {
-        // 从当前歌曲列表中移除该歌曲
-        const songIndex = (librarySongs.value || []).findIndex((song) => song.id == otherStore.selectedItem.id)
-        if(songIndex !== -1) {
-          librarySongs.value.splice(songIndex, 1)
-        }
-        
-        // 检查是否从"我喜欢的音乐"歌单删除，如果是则同步更新喜欢列表
-        await updateLikelistIfFromFavorite()
-        
-        // 如果当前正在查看该歌单，实时更新歌单内容
-        await updateCurrentPlaylistIfViewing(otherStore.selectedPlaylist.id)
-        
-        updatePlaylistCache(otherStore.selectedPlaylist.id)
-        const isFavoritePlaylist = userStore.favoritePlaylistId && otherStore.selectedPlaylist.id == userStore.favoritePlaylistId
-        noticeOpen(isFavoritePlaylist ? '已取消喜欢' : '删除成功', 2)
-      } else {
-        noticeOpen('删除失败', 2)
-      }
-    } catch (error) {
-      console.error('删除歌曲失败:', error)
-      noticeOpen('删除失败', 2)
-    }
-  }
-
   const markPlaylistDetailStale = playlistId => {
     schedulePlaylistCacheInvalidation()
     libraryStore.markPlaylistOverviewStale()
     if (playlistId) libraryStore.invalidatePlaylistDetailCache(playlistId)
   }
 
-  const updatePlaylistCache = playlistId => {
-    otherStore.addPlaylistShow = false
-    createActive.value = false
-    markPlaylistDetailStale(playlistId)
+  const editPlaylistTrack = async (op, playlist, songId) => {
+    const account = userStore.user
+    if (!account?.userId || !playlist?.id || !songId) return false
+    const key = [account.userId, op, playlist.id, songId].join(':')
+    if (pendingEdits.has(key)) return false
+    pendingEdits.add(key)
+    const adding = op === 'add'
+    const failure = adding ? '添加至歌单错误' : '删除失败'
     try {
-      if(listType1.value == 0 && listType2.value == 0) {
-        const myPlaylistElement = document.getElementById('myPlaylist')
-        if (myPlaylistElement) {
-          myPlaylistElement.click()
+      const result = await updatePlaylist({ op, pid: playlist.id, tracks: songId })
+      if (account !== userStore.user) return false
+      if (!isPlaylistTrackOperationSuccess(result)) {
+        noticeOpen(failure, 2)
+        return false
+      }
+
+      const viewing = libraryStore.activePlaylist?.id == playlist.id
+      const favorite = userStore.favoritePlaylistId == playlist.id || Number(playlist.specialType) === 5
+      if (favorite) userStore.setSongLiked(songId, adding)
+      if (viewing && !adding) {
+        const index = libraryStore.librarySongs?.findIndex(song => song.id == songId)
+        if (index >= 0) libraryStore.librarySongs.splice(index, 1)
+      }
+
+      // 只在重新加载前清理一次，避免取消新详情还在进行的分页。
+      markPlaylistDetailStale(playlist.id)
+      if (viewing) {
+        try {
+          await libraryStore.updatePlaylistDetail(playlist.id, { deferRemaining: true })
+        } catch (error) {
+          console.error('更新歌单失败:', error)
         }
       }
-    } catch (e) {
-      console.error('点击myPlaylist失败，忽略:', e)
-    }
-  }
-
-  // 检查并更新当前查看的歌单
-  const updateCurrentPlaylistIfViewing = async playlistId => {
-    if (!playlistId) return
-    // 检查当前是否在查看被删除歌曲的歌单
-    if (libraryStore.libraryInfo && libraryStore.libraryInfo.id == playlistId) {
-        try {
-            markPlaylistDetailStale(playlistId)
-            // 重新获取歌单详情
-            await libraryStore.updatePlaylistDetail(playlistId, { deferRemaining: true })
-        } catch (error) {
-            console.error('更新歌单失败:', error)
-        }
-    }
-  }
-
-  // 检查是否从"我喜欢的音乐"删除歌曲，如果是则同步更新喜欢列表
-  const updateLikelistIfFromFavorite = async () => {
-    try {
-      // 检查被删除的歌单是否是"我喜欢的音乐"歌单
-      const isFromFavoritePlaylist = userStore.favoritePlaylistId && 
-        otherStore.selectedPlaylist.id == userStore.favoritePlaylistId
-      
-      if (isFromFavoritePlaylist) {
-        // 从本地喜欢列表中移除该歌曲
-        if (Array.isArray(userStore.likelist) && userStore.likelist.includes(otherStore.selectedItem.id)) {
-          const likeIndex = userStore.likelist.indexOf(otherStore.selectedItem.id)
-          userStore.likelist.splice(likeIndex, 1)
-        }
-        
-        // 异步获取最新的喜欢列表以确保数据最终一致
-        try {
-          const res = await getLikelist(userStore.user.userId)
-          userStore.updateLikelist(res?.ids)
-        } catch (error) {
-          console.error('同步喜欢列表失败:', error)
-        }
-      }
+      if (account !== userStore.user) return false
+      otherStore.addPlaylistShow = false
+      createActive.value = false
+      noticeOpen(adding ? `已添加到${playlist.name}` : favorite ? '已取消喜欢' : '删除成功', 2)
+      return true
     } catch (error) {
-      console.error('检查并更新喜欢列表失败:', error)
+      if (account === userStore.user) noticeOpen(failure, 2)
+      console.error('编辑歌单失败:', error)
+      return false
+    } finally {
+      pendingEdits.delete(key)
     }
+  }
+
+  const deleteFromPlaylist = () => {
+    const playlist = otherStore.selectedPlaylist
+    if (libraryStore.activePlaylist?.id != playlist?.id) return
+    return editPlaylistTrack('del', playlist, otherStore.selectedItem?.id)
+  }
+
+  const addToMyPlaylist = (target, songId = otherStore.selectedItem?.id) => {
+    return editPlaylistTrack('add', normalizePlaylistTarget(target), songId)
   }
 
   const newPlaylist = () => {
@@ -213,25 +160,33 @@
     justNewPlaylist.value = true
   }
 
-  const deleteMyPlaylist = () => {
-    let params = {
-      id: otherStore.selectedItem.id
-    }
-    deletePlaylist(params).then(result => {
-      if(result.code == 200) {
-        if(listType1.value == 0 && listType2.value == 0) {
-          document.getElementById('myPlaylist').click()
-          noticeOpen('删除成功', 2)
-        }
+  const deleteMyPlaylist = async () => {
+    const playlistId = otherStore.selectedItem?.id
+    const account = userStore.user
+    if (!account?.userId || !playlistId) return
+    const key = `${account.userId}:delete:${playlistId}`
+    if (pendingEdits.has(key)) return
+    pendingEdits.add(key)
+    try {
+      const result = await deletePlaylist({ id: playlistId })
+      if (account !== userStore.user) return
+      if (result?.code == 200) {
+        markPlaylistDetailStale(playlistId)
+        noticeOpen('删除成功', 2)
       } else {
-        noticeOpen("删除歌单失败", 2)
+        noticeOpen('删除歌单失败', 2)
       }
-      
-    })
+    } catch {
+      if (account === userStore.user) noticeOpen('删除歌单失败', 2)
+    } finally {
+      pendingEdits.delete(key)
+    }
   }
 
   const copySongLink = async () => {
-    const link = `https://music.163.com/#/song?id=${otherStore.selectedItem.id}`
+    const targetId = otherStore.selectedItem?.id
+    if (!targetId) return
+    const link = `https://music.163.com/#/song?id=${targetId}`
     otherStore.contextMenuShow = false
     const copied = await copyToClipboard(link)
     noticeOpen(copied ? '歌曲链接已复制' : '复制失败', 2)
@@ -268,31 +223,39 @@
       return
     }
   }
-  const createAndAdd = () => {
-    const playlistName = String(newPlaylistTitle.value || '').trim()
-    if(playlistName) {
-      let params = {
-        name: playlistName,
-        privacy: (isPrivacy.value ? 10 : 0),
+  const createAndAdd = async () => {
+    const name = String(newPlaylistTitle.value || '').trim()
+    const account = userStore.user
+    const createOnly = justNewPlaylist.value
+    const songId = otherStore.selectedItem?.id
+    if (!name || !account?.userId || creatingPlaylist || (!createOnly && !songId)) return
+
+    creatingPlaylist = true
+    try {
+      const result = await createPlaylist({ name, privacy: isPrivacy.value ? 10 : 0 })
+      if (account !== userStore.user) return
+      if (result?.code != 200 || !result.id) {
+        noticeOpen('创建歌单错误', 2)
+        return
       }
-      createPlaylist(params).then(result => {
-        if(result.code == 200) {
-          newPlaylistTitle.value = null
-          isPrivacy.value = false
-          if(justNewPlaylist.value) {
-            document.getElementById('myPlaylist').click()
-            otherStore.addPlaylistShow = false
-            justNewPlaylist.value = false
-            noticeOpen('添加成功', 2)
-            return
-          }
-          addToMyPlaylist({ id: result.id, name: playlistName })
-        } else {
-          noticeOpen('创建歌单错误', 2)
-        }
-      })
+      newPlaylistTitle.value = null
+      isPrivacy.value = false
+      if (createOnly) {
+        markPlaylistDetailStale(result.id)
+        otherStore.addPlaylistShow = false
+        justNewPlaylist.value = false
+        noticeOpen('添加成功', 2)
+      } else {
+        const added = await addToMyPlaylist({ id: result.id, name }, songId)
+        if (!added && account === userStore.user) libraryStore.markPlaylistOverviewStale()
+      }
+    } catch {
+      if (account === userStore.user) noticeOpen('创建歌单错误', 2)
+    } finally {
+      creatingPlaylist = false
     }
   }
+
   const createCancel = () => {
     if(justNewPlaylist.value) {
       otherStore.addPlaylistShow = false
@@ -300,24 +263,6 @@
       return
     }
     createActive.value = false
-  }
-  const addToMyPlaylist = playlistTarget => {
-      const playlist = normalizePlaylistTarget(playlistTarget)
-      let params = {
-        op: 'add',
-        pid: playlist.id,
-        tracks: otherStore.selectedItem.id
-      }
-      updatePlaylist(params).then(result => {
-        if(isPlaylistUpdateSuccess(result)) {
-          updateCurrentPlaylistIfViewing(playlist.id).finally(() => {
-            updatePlaylistCache(playlist.id)
-            noticeOpen(`已添加到${playlist.name}`, 2)
-          })
-        }else {
-          noticeOpen('添加至歌单错误', 2)
-        }
-      })
   }
 </script>
 

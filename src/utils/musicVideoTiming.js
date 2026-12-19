@@ -23,15 +23,12 @@ export function buildMusicVideoTimingSegment(musicStart, videoRange) {
 export function hasTimingOverlap(timingList, nextTiming) {
     const list = Array.isArray(timingList) ? timingList : [];
 
-    return list.some(item => !(
-        (nextTiming.start < item.start && nextTiming.end < item.start) ||
-        (nextTiming.start > item.end && nextTiming.end > item.end)
-    ));
+    return list.some(item => nextTiming.start < item.end && nextTiming.end > item.start);
 }
 
 export function clampVideoTimingRange(videoRange, maxMusicDurationFromStart) {
     const videoStart = videoRange[0];
     const videoEnd = videoRange[1];
-    const videoDuration = videoEnd - videoStart;
-    return [videoStart, videoEnd - (videoDuration - maxMusicDurationFromStart)];
+    const maxDuration = Math.max(0, Number(maxMusicDurationFromStart) || 0);
+    return [videoStart, Math.min(videoEnd, videoStart + maxDuration)];
 }

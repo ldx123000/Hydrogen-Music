@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import { absolutePosition } from '../utils/domHandler';
 
 const props = defineProps({
@@ -60,7 +60,8 @@ const triggerTitle = computed(() => `排序：${currentOption.value?.label || '�
 
 const positionMenu = async () => {
     await nextTick();
-    const searchInput = trigger.value.closest('.song-filter-input');
+    if (!menuOpen.value || !trigger.value || !menu.value) return;
+    const searchInput = trigger.value.closest('.song-filter-input') || trigger.value;
     absolutePosition(menu.value, searchInput, 'right');
 };
 const toggleMenu = () => {
@@ -82,6 +83,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
     document.removeEventListener('click', closeMenu);
     window.removeEventListener('resize', closeMenu);
+});
+onDeactivated(() => {
+    closeMenu();
 });
 </script>
 

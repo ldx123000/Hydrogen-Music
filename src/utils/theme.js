@@ -14,6 +14,7 @@ function isSystemDark() {
   return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
+let mediaQueryList = null;
 let mediaListener = null;
 
 function applyClass(isDark) {
@@ -24,19 +25,21 @@ function applyClass(isDark) {
 
 function bindSystemListener() {
   if (!window.matchMedia) return;
+  unbindSystemListener();
   const mql = window.matchMedia('(prefers-color-scheme: dark)');
+  mediaQueryList = mql;
   mediaListener = (e) => applyClass(e.matches);
   if (mql.addEventListener) mql.addEventListener('change', mediaListener);
   else if (mql.addListener) mql.addListener(mediaListener);
 }
 
 function unbindSystemListener() {
-  if (!window.matchMedia) return;
-  const mql = window.matchMedia('(prefers-color-scheme: dark)');
-  if (mediaListener) {
+  const mql = mediaQueryList;
+  if (mql && mediaListener) {
     if (mql.removeEventListener) mql.removeEventListener('change', mediaListener);
     else if (mql.removeListener) mql.removeListener(mediaListener);
   }
+  mediaQueryList = null;
   mediaListener = null;
 }
 

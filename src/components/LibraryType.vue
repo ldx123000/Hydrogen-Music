@@ -1,12 +1,13 @@
 <script setup>
   import { onActivated, ref, watch } from 'vue'
   import router from '../router/router'
-  import { getUserPlaylistCount, getUserPlaylist } from '../api/user'
+  import { loadLibraryPages } from '../utils/libraryPages'
   import { getUserSubAlbum } from '../api/album'
   import { getUserSubArtists } from '../api/artist'
   import { getUserSubMV } from '../api/mv'
   import { useUserStore } from '../store/userStore'
   import { getDjSubList } from '../api/dj'
+  import { useDjStore } from '../store/djStore'
   import { useLibraryStore } from '../store/libraryStore'
   import { useLocalStore } from '../store/localStore'
   import { resolveFavoritePlaylistMeta } from '../utils/favoritePlaylist'
@@ -16,7 +17,8 @@
   const userStore = useUserStore()
   const { user } = storeToRefs(userStore)
   const libraryStore = useLibraryStore()
-  const { changeLibraryList, updateUserPlaylistCount, updateUserPlaylist } = libraryStore
+  const djStore = useDjStore()
+  const { changeLibraryList, loadPlaylistOverview } = libraryStore
   const { libraryList, libraryListAlbum, libraryListAritist, listType1, listType2, playlistOverviewVersion, playlistOverviewRefreshSilent } = storeToRefs(libraryStore)
   const localStore = useLocalStore()
 
@@ -28,11 +30,8 @@
   const typeFour = ref(0)
   const lastLoadedUserId = ref(null)
   const lastHandledPlaylistOverviewVersion = ref(playlistOverviewVersion.value)
-  const SUB_ALBUM_PAGE_SIZE = 100
+  const subscriptionPages = [getUserSubAlbum, getUserSubArtists, getUserSubMV, getDjSubList]
   let libraryRequestToken = 0
-
-//   const typeList = [['我创建的','我收藏的'],['专辑','歌手','MV'],['正在下载','下载完成'],['全部','专辑','歌手']]
-//   const currentList = ref(typeList[0])
 
   function getCurrentUserId() {
     const userId = user.value?.userId
@@ -59,173 +58,51 @@
     libraryStore.setPlaylistOverviewTrackCount(playlistId, userStore.likelist.length)
   }
 
-  async function loadUserPlaylist(requestToken, requestUserId, options = {}) {
-    if (!requestUserId) {
-      clearAccountLibraryLists()
-      return false
-    }
-
-    const params = {
-      uid: requestUserId,
-      limit: 500,
-      offset: 0,
-      timestamp: Date.now()
-    }
-
-    try {
-      const listCount = await getUserPlaylistCount(options)
-      if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-
-      updateUserPlaylistCount(listCount)
-
-      const list = await getUserPlaylist(params, options)
-      if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-
-      updateUserPlaylist(Array.isArray(list?.playlist) ? list.playlist : [])
-      syncFavoritePlaylistTrackCount()
-      lastHandledPlaylistOverviewVersion.value = playlistOverviewVersion.value
-      lastLoadedUserId.value = requestUserId
-      return true
-    } catch (error) {
-      if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-      console.error('加载用户歌单失败:', error)
-      clearAccountLibraryLists()
-      return false
-    }
-  }
-
-  async function loadAllUserSubAlbums(requestToken, requestUserId) {
-    if (!requestUserId) {
-      clearAccountLibraryLists()
-      return false
-    }
-
-    const albums = []
-    let offset = 0
-
-    try {
-      while (true) {
-        if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-
-        const result = await getUserSubAlbum({
-          limit: SUB_ALBUM_PAGE_SIZE,
-          offset,
-        })
-        if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-
-        const currentPageAlbums = Array.isArray(result?.data) ? result.data : []
-        const totalCount = Number(result?.count)
-
-        albums.push(...currentPageAlbums)
-
-        if (currentPageAlbums.length == 0) break
-
-        offset += currentPageAlbums.length
-
-        if (currentPageAlbums.length < SUB_ALBUM_PAGE_SIZE) break
-        if (Number.isFinite(totalCount) && totalCount >= 0 && albums.length >= totalCount) break
-      }
-
-      if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-
-      libraryList.value = albums
-      listType2.value = 0
-      libraryListAlbum.value = albums
-      lastLoadedUserId.value = requestUserId
-      return true
-    } catch (error) {
-      if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-      console.error('加载收藏专辑失败:', error)
-      clearAccountLibraryLists()
-      return false
-    }
-  }
-
   async function refreshCurrentSection(options = {}) {
     const requestUserId = getCurrentUserId()
     const requestToken = ++libraryRequestToken
+    const isActive = () => isLibraryRequestActive(requestToken, requestUserId)
+    const section = option.value
+    const tab = [typeOne, typeTwo, typeThree, typeFour][section].value
+    const switchingPlaylistTab = section === 0 && listType1.value === 0 && listType2.value !== tab
+    if (listType1.value !== section || listType2.value !== tab) libraryList.value = null
+    listType1.value = section
+    listType2.value = tab
 
-    if (userStore.localOnlyMode) {
-      option.value = 3
-      typeTracker.value = 3
-      listType1.value = 3
-      listType2.value = typeFour.value
-      return true
-    }
-
-    if ((option.value == 0 || option.value == 1) && !requestUserId) {
-      clearAccountLibraryLists()
-      return false
-    }
-
-    if (option.value == 0) {
-      const loaded = await loadUserPlaylist(requestToken, requestUserId, options)
-      if (!loaded || !isLibraryRequestActive(requestToken, requestUserId)) return false
-      listType2.value = typeOne.value == 0 ? 0 : 1
-      changeLibraryList(typeOne.value == 0 ? 0 : 1)
-    } else if (option.value == 1 && typeTwo.value == 0) {
-      const loaded = await loadAllUserSubAlbums(requestToken, requestUserId)
-      if (!loaded || !isLibraryRequestActive(requestToken, requestUserId)) return false
-    } else if (option.value == 1 && typeTwo.value == 1) {
-      try {
-        const result = await getUserSubArtists()
-        if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-        libraryList.value = Array.isArray(result?.data) ? result.data : []
-        listType2.value = 1
-        libraryListAritist.value = libraryList.value
-        lastLoadedUserId.value = requestUserId
-      } catch (error) {
-        if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-        console.error('加载收藏歌手失败:', error)
+    if (section === 0 || section === 1) {
+      if (!requestUserId || userStore.localOnlyMode) {
         clearAccountLibraryLists()
         return false
       }
-    } else if (option.value == 1 && typeTwo.value == 2) {
       try {
-        const result = await getUserSubMV()
-        if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-        const list = Array.isArray(result?.data) ? result.data.map(item => ({ ...item, id: item?.vid })) : []
-        libraryList.value = list
-        listType2.value = 2
+        if (section === 0) {
+          const loaded = await loadPlaylistOverview({ ...options, reuse: switchingPlaylistTab })
+          if (!loaded || !isActive()) return false
+          syncFavoritePlaylistTrackCount()
+          lastHandledPlaylistOverviewVersion.value = playlistOverviewVersion.value
+          changeLibraryList(tab)
+        } else {
+          const list = await loadLibraryPages(subscriptionPages[tab], isActive)
+          if (!list || !isActive()) return false
+          libraryList.value = tab === 2 ? list.map(item => ({ ...item, id: item.vid })) : list
+          if (tab === 0) libraryListAlbum.value = list
+          if (tab === 1) libraryListAritist.value = list
+        }
         lastLoadedUserId.value = requestUserId
       } catch (error) {
-        if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-        console.error('加载收藏 MV 失败:', error)
-        clearAccountLibraryLists()
+        if (!isActive()) return false
+        console.error('加载音乐库列表失败:', error)
+        if (!options.silent) libraryList.value = null
         return false
       }
-    } else if (option.value == 1 && typeTwo.value == 3) {
-      try {
-        const result = await getDjSubList({ limit: 50, offset: 0 })
-        if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-        libraryList.value = result?.djRadios || result?.data || result?.radios || []
-        listType2.value = 3
-        lastLoadedUserId.value = requestUserId
-      } catch (error) {
-        if (!isLibraryRequestActive(requestToken, requestUserId)) return false
-        console.error('加载收藏电台失败:', error)
-        clearAccountLibraryLists()
-        return false
-      }
-    } else if (option.value == 2 && typeThree.value == 0) {
-      listType2.value = 0
-    } else if (option.value == 2 && typeThree.value == 1) {
-      listType2.value = 1
-    } else if (option.value == 3 && typeFour.value == 0) {
-      listType2.value = 0
-    } else if (option.value == 3 && typeFour.value == 1) {
-      listType2.value = 1
-    } else if (option.value == 3 && typeFour.value == 2) {
-      listType2.value = 2
     }
 
-    if(document.getElementById('libraryListScroll'))
-      document.getElementById('libraryListScroll').scrollTop = 0
+    const scroll = document.getElementById('libraryListScroll')
+    if (scroll && !options.silent) scroll.scrollTop = 0
     return true
   }
-  
+
   function changeTracker(num) {
-    listType1.value = num
     option.value = num
     typeTracker.value = num
     void refreshCurrentSection()
@@ -263,6 +140,7 @@
     (nextUserId, previousUserId) => {
       if (nextUserId === previousUserId) return
       lastLoadedUserId.value = null
+      clearAccountLibraryLists()
       if (option.value == 0 || option.value == 1) {
         void refreshCurrentSection()
       }
@@ -282,6 +160,10 @@
       void refreshCurrentSection({ silent: playlistOverviewRefreshSilent.value })
     }
   )
+
+  watch(() => djStore.subscriptionChange, () => {
+    if (option.value === 1 && typeTwo.value === 3) void refreshCurrentSection({ silent: true })
+  })
 
   onActivated(() => {
     const currentUserId = getCurrentUserId()

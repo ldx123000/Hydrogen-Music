@@ -1,11 +1,10 @@
-const { Menu, Tray, ipcMain, nativeImage } = require('electron')
+const { Menu, Tray, ipcMain, nativeImage, app } = require('electron')
 const path = require('path')
+const { getMainWindow, sendToMainWindow } = require('./mainWindowBridge')
 
 const trayState = {
     initialized: false,
     trayReady: false,
-    win: null,
-    app: null,
     tray: null,
     contextMenu: null,
     removeWindowListeners: null,
@@ -27,10 +26,6 @@ const windowsThumbarIcons = canUseWindowsThumbar
     }
     : null
 
-function getActiveWindow() {
-    return trayState.win
-}
-
 function createButtonIcon(iconName) {
     const buttonIconPath = path.resolve(__dirname, `../assets/icon/${iconName}.png`)
     const icon = nativeImage.createFromPath(buttonIconPath)
@@ -38,11 +33,9 @@ function createButtonIcon(iconName) {
 }
 
 function sendPlayerCommand(channel, payload) {
-    const win = getActiveWindow()
-    if (!win || win.isDestroyed?.()) return
-    if (!win.webContents || win.webContents.isDestroyed?.()) return
-    if (typeof payload === 'undefined') win.webContents.send(channel)
-    else win.webContents.send(channel, payload)
+    return typeof payload === 'undefined'
+        ? sendToMainWindow(channel)
+        : sendToMainWindow(channel, payload)
 }
 
 function createWindowsThumbarButton({ icon, tooltip, channel, payload, disabled = false, hidden = false }) {
@@ -51,7 +44,7 @@ function createWindowsThumbarButton({ icon, tooltip, channel, payload, disabled 
         tooltip,
         click() {
             sendPlayerCommand(channel, payload)
-        }
+        },
     }
     if (hidden) button.flags = ['hidden']
     else if (disabled) button.flags = ['disabled']
@@ -67,7 +60,7 @@ function buildWindowsThumbarButtons() {
             tooltip: '上一首',
             channel: 'music-song-control',
             payload: 'last',
-            disabled: !trayState.hasCurrentSong,
+            disabled: !trayState.hasPrevious,
         }),
         createWindowsThumbarButton({
             icon: windowsThumbarIcons.play,
@@ -88,14 +81,14 @@ function buildWindowsThumbarButtons() {
             tooltip: '下一首',
             channel: 'music-song-control',
             payload: 'next',
-            disabled: !trayState.hasCurrentSong,
-        })
+            disabled: !trayState.hasNext,
+        }),
     ]
 }
 
 function refreshWindowsThumbar() {
-    const win = getActiveWindow()
-    if (!canUseWindowsThumbar || !trayState.winIsShow || !win || win.isDestroyed?.()) return
+    const win = getMainWindow()
+    if (!canUseWindowsThumbar || !trayState.winIsShow || !win) return
     const applied = win.setThumbarButtons(buildWindowsThumbarButtons())
     if (applied === false && !trayState.hasLoggedWindowsThumbarFailure) {
         trayState.hasLoggedWindowsThumbarFailure = true
@@ -168,23 +161,23 @@ function ensureTrayCreated(iconPath) {
         {
             id: 'tray-play',
             label: '播放',
-            click: () => sendPlayerCommand('music-playing-control')
+            click: () => sendPlayerCommand('music-playing-control'),
         },
         {
             id: 'tray-pause',
             label: '暂停',
             visible: false,
-            click: () => sendPlayerCommand('music-playing-control')
+            click: () => sendPlayerCommand('music-playing-control'),
         },
         {
             id: 'tray-last',
             label: '上一首',
-            click: () => sendPlayerCommand('music-song-control', 'last')
+            click: () => sendPlayerCommand('music-song-control', 'last'),
         },
         {
             id: 'tray-next',
             label: '下一首',
-            click: () => sendPlayerCommand('music-song-control', 'next')
+            click: () => sendPlayerCommand('music-song-control', 'next'),
         },
         {
             label: '播放模式',
@@ -193,40 +186,30 @@ function ensureTrayCreated(iconPath) {
                 { id: 'tray-playmode-1', label: '列表循环', type: 'radio', click: () => sendPlayerCommand('music-playmode-control', 1) },
                 { id: 'tray-playmode-2', label: '单曲循环', type: 'radio', click: () => sendPlayerCommand('music-playmode-control', 2) },
                 { id: 'tray-playmode-3', label: '随机播放', type: 'radio', click: () => sendPlayerCommand('music-playmode-control', 3) },
-            ]
+            ],
         },
         {
             label: '退出',
-            click: () => sendPlayerCommand('player-save')
-        }
+            click: () => app.quit(),
+        },
     ])
     trayState.tray.setToolTip('Hydrogen Music')
     trayState.tray.setContextMenu(trayState.contextMenu)
     trayState.tray.on('double-click', () => {
-        const win = getActiveWindow()
-        if (win && !win.isDestroyed?.()) win.show()
+        const win = getMainWindow()
+        if (win) win.show()
     })
 
     syncTrayMenuPlaybackState()
     refreshWindowsThumbar()
 }
 
-module.exports = function InitTray(win, app, iconPath) {
-    trayState.win = win
-    trayState.app = app
+module.exports = function InitTray(win, appRef, iconPath) {
     attachWindowListeners(win)
 
     if (trayState.initialized) {
-        if (app && typeof app.whenReady === 'function') {
-            app.whenReady().then(() => ensureTrayCreated(iconPath))
-        }
-        return {
-            setWindow(nextWin) {
-                trayState.win = nextWin
-                attachWindowListeners(nextWin)
-                refreshWindowsThumbar()
-            },
-        }
+        if (appRef?.whenReady) appRef.whenReady().then(() => ensureTrayCreated(iconPath))
+        return
     }
 
     trayState.initialized = true
@@ -254,13 +237,5 @@ module.exports = function InitTray(win, app, iconPath) {
         }
     })
 
-    app.whenReady().then(() => ensureTrayCreated(iconPath))
-
-    return {
-        setWindow(nextWin) {
-            trayState.win = nextWin
-            attachWindowListeners(nextWin)
-            refreshWindowsThumbar()
-        },
-    }
+    appRef.whenReady().then(() => ensureTrayCreated(iconPath))
 }

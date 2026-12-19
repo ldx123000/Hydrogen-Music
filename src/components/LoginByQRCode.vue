@@ -4,7 +4,7 @@
   import QRCode from 'qrcode'
   import DataCheckAnimaton from './DataCheckAnimaton.vue'
   import { createQRcode, getQRcodeKey, checkQRcodeStatus } from '../api/login'
-  import { loginHandle } from '../utils/handle'
+  import { applyLoginSession } from '../utils/accountSession'
   import { isLogin } from '../utils/authority'
   import { noticeOpen } from '../utils/dialog'
 
@@ -25,8 +25,23 @@
   const loginCompleted = ref(false)
   let pollingSessionId = 0
   let qrLoadSessionId = 0
+  const clearPollingTimer = () => {
+    pollingSessionId += 1
+    if (checkQRInterval.value) {
+      clearTimeout(checkQRInterval.value)
+      checkQRInterval.value = null
+    }
+    pollingActive.value = false
+  }
+
+  const clearTimer = () => {
+    qrLoadSessionId += 1
+    loadingQr.value = false
+    clearPollingTimer()
+  }
+
   const resetQrState = () => {
-    clearTimer()
+    clearPollingTimer()
     loginCompleted.value = false
     pollingInFlight.value = false
     qrKey.value = null
@@ -35,15 +50,6 @@
     statusTitle.value = '请使用网易云音乐扫码'
     statusTitleEN.value = 'QRCODE'
     loging.value = -1
-  }
-
-  const clearTimer = () => {
-    pollingSessionId += 1
-    if (checkQRInterval.value) {
-      clearTimeout(checkQRInterval.value)
-      checkQRInterval.value = null
-    }
-    pollingActive.value = false
   }
 
   const scheduleNextPoll = (sessionId, delay = 1000) => {
@@ -65,7 +71,7 @@
 
   const startPolling = () => {
     if (loginCompleted.value) return
-    clearTimer()
+    clearPollingTimer()
     pollingActive.value = true
     const sessionId = pollingSessionId
     scheduleNextPoll(sessionId)
@@ -117,7 +123,9 @@
       statusTitleEN.value = 'ERROR'
       loging.value = -1
     } finally {
-      loadingQr.value = false
+      if (loadSessionId === qrLoadSessionId) {
+        loadingQr.value = false
+      }
     }
   }
 
@@ -184,7 +192,9 @@
         loginCompleted.value = true
         qrKey.value = null
         clearTimer()
-        void loginHandle(result, 'qr')
+        void applyLoginSession(result).catch(error => {
+          console.error('登录后初始化用户数据失败:', error)
+        })
         emits('jumpTo')
       }
     } catch (_) {

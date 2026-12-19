@@ -65,8 +65,8 @@
   }
   const playRecAll = async () => {
     if(isLogin()) {
-        await libraryStore.updateRecommendSongs()
-        await playAll('rec', libraryStore.librarySongs)
+        const songs = await libraryStore.loadRecommendSongsForPlayback()
+        if (songs) await playAll('rec', songs)
     } else {
         noticeOpen("请先登录", 2)
         router.push('/login')

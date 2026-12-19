@@ -35,8 +35,24 @@ export function togetherShareLink(roomId, inviterId, songId) {
 
 export const togetherPlayMode = value => ['ORDER_LOOP', 'ORDER_LOOP', 'SINGLE_LOOP', 'RANDOM'][value] || 'ORDER_LOOP'
 export const localPlayMode = value => ({ ORDER_LOOP: 1, SINGLE_LOOP: 2, RANDOM: 3 })[value] ?? 1
-export const togetherIds = value => Array.isArray(value)
-    ? [...new Set(value.map(item => String(item?.songId ?? item?.id ?? item)).filter(id => /^\d+$/.test(id) && Number(id) > 0))] : []
+export const togetherIds = value => {
+    if (!Array.isArray(value) || value.length === 0) return []
+    const seen = new Set()
+    const result = []
+    for (const item of value) {
+        const id = String(item?.songId ?? item?.id ?? item)
+        if (/^\d+$/.test(id) && Number(id) > 0 && !seen.has(id)) {
+            seen.add(id)
+            result.push(id)
+        }
+    }
+    return result
+}
+
+function playlistVersionKey(version) {
+    if (!Array.isArray(version) || version.length === 0) return ''
+    return version.map(item => `${item?.userId ?? ''}:${item?.version ?? ''}`).join(',')
+}
 
 export function commandIdentity(command) {
     return command ? [command.serverSeq, command.userId, command.clientSeq, command.commandType, command.targetSongId, command.playStatus, command.progress].join(':') : ''
@@ -61,7 +77,9 @@ export function createTogetherSession({ state, api, playback, userId, applyRemot
     let pending = Promise.resolve()
     let last = null
     let queueKey = ''
+    let shuffleOrder = []
     let versions = []
+    let lastVersionKey = ''
     let seenCommand = ''
     let newestServerSeq = 0
     let awaitingEcho = null
@@ -94,7 +112,9 @@ export function createTogetherSession({ state, api, playback, userId, applyRemot
         generation++
         last = null
         queueKey = ''
+        shuffleOrder = []
         versions = []
+        lastVersionKey = ''
         seenCommand = ''
         newestServerSeq = 0
         awaitingEcho = null
@@ -184,11 +204,31 @@ export function createTogetherSession({ state, api, playback, userId, applyRemot
             if (!newerRemote && now() - awaitingEcho.at < 10000) return
             awaitingEcho = null
         }
-        const ids = togetherIds(playlist.displayList?.result)
-        const randomIds = togetherIds(playlist.randomList?.result || ids)
         const mode = playlist.playMode || state.mode
-        const nextKey = `${mode}|${ids.join(',')}|${randomIds.join(',')}`
-        const queueChanged = Array.isArray(playlist.displayList?.result) && nextKey !== queueKey
+        const nextVersionKey = playlistVersionKey(playlist.version)
+        const displayRaw = playlist.displayList?.result
+        const randomRaw = playlist.randomList?.result
+        const canSkipQueueDiff = !force
+            && !!queueKey
+            && !!nextVersionKey
+            && nextVersionKey === lastVersionKey
+            && mode === state.mode
+            && Array.isArray(displayRaw)
+            && displayRaw.length === state.queue.length
+        let ids = null
+        let randomIds = shuffleOrder
+        let appliedVersion = nextVersionKey
+        let nextKey = queueKey
+        let queueChanged = false
+        if (Array.isArray(displayRaw) && !canSkipQueueDiff) {
+            ids = togetherIds(displayRaw)
+            randomIds = Array.isArray(randomRaw) ? togetherIds(randomRaw) : ids
+            // 随机顺序可能与主列表分批到达，补齐前不能跳过同版本的后续响应。
+            if (mode === 'RANDOM' && (!Array.isArray(randomRaw) || randomIds.length !== ids.length)) appliedVersion = ''
+            nextKey = `${mode}|${ids.join(',')}|${randomIds.join(',')}`
+            queueChanged = nextKey !== queueKey
+            if (!queueChanged) lastVersionKey = appliedVersion
+        }
         const identity = hasCommand ? commandIdentity(command) : ''
         const commandChanged = hasCommand && (force || identity !== seenCommand)
         if (!queueChanged && !commandChanged) return
@@ -200,7 +240,13 @@ export function createTogetherSession({ state, api, playback, userId, applyRemot
                 position: () => commandPosition(command, now(), receivedAt),
             }, () => active(token) && revision === localRevision)
             if (!active(token) || revision !== localRevision) return
-            if (queueChanged) { queueKey = nextKey; state.queue = ids; state.mode = mode }
+            if (queueChanged) {
+                queueKey = nextKey
+                lastVersionKey = appliedVersion
+                shuffleOrder = randomIds
+                state.queue = ids
+                state.mode = mode
+            }
             if (commandChanged) {
                 seenCommand = identity
                 newestServerSeq = Math.max(newestServerSeq, serverSeq)
@@ -252,7 +298,9 @@ export function createTogetherSession({ state, api, playback, userId, applyRemot
                 playMode: mode, displayList: ids, randomList: randomIds })
             if (!active(token)) return
             versions = version
+            lastVersionKey = playlistVersionKey(version)
             queueKey = key
+            shuffleOrder = randomIds
             state.queue = ids
             state.mode = mode
         }

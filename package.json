@@ -13,7 +13,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "postinstall": "node scripts/patch-ncm-api.cjs",
-    "start": "nodemon --exec electron . --watch ./ --ext js,vue,html,css,json",
+    "start": "nodemon --exec electron . --watch background.js --watch src/electron --watch src/shared --ext js,mjs,cjs,json",
     "_dist": "vite build && node scripts/build.js -p always",
     "dist": "vite build && node scripts/build.js -p never",
     "mpv:download": "node scripts/mpv-audio-only/download-artifacts.cjs",
@@ -32,12 +32,9 @@
   "dependencies": {
     "@neteasecloudmusicapienhanced/api": "^4.35.1",
     "axios": "^1.12.2",
-    "dbus-next": "^0.10.2",
     "electron-store": "^11.0.2",
     "electron-updater": "^6.6.2",
-    "fs-extra": "^11.3.2",
     "iconv-lite": "^0.6.3",
-    "mime-types": "^3.0.2",
     "mpris-service": "^2.1.2",
     "music-metadata": "^13.2.2",
     "nanoid": "^5.1.6"

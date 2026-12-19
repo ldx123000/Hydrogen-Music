@@ -1,8 +1,10 @@
-import { defineStore } from "pinia";
-import { getCloudDiskData } from "../api/cloud";
-import { getSongDetail } from "../api/song";
-import { mergeSongMetadata } from "../utils/songMetadata";
-import { getSongCoverUrl } from "../utils/coverBackdrop";
+import { defineStore } from 'pinia'
+import { useUserStore } from './userStore'
+import { getCloudDiskData } from '../api/cloud'
+import { getSongDetail } from '../api/song'
+import { mergeSongMetadata } from '../utils/songMetadata'
+import { getSongCoverUrl } from '../utils/coverBackdrop'
+import { loadLibraryPages } from '../utils/libraryPages'
 
 const BYTES_PER_GB = 1024 * 1024 * 1024
 const CLOUD_DETAIL_BATCH_SIZE = 100
@@ -29,10 +31,9 @@ function clearCloudDataState(store) {
     store.loadedAt = 0
 }
 
-function buildCloudDataSnapshot(result) {
-    const cloudSongs = Array.isArray(result?.data) ? result.data : []
+function buildCloudDataSnapshot(result, cloudSongs) {
     return {
-        count: Number(result?.count || 0),
+        count: Number(result?.count ?? cloudSongs.length),
         size: Number(((Number(result?.size) || 0) / BYTES_PER_GB).toFixed(1)),
         maxSize: Number(Number(result?.maxSize || 0) / BYTES_PER_GB),
         cloudSongs,
@@ -59,73 +60,63 @@ function hasCloudDataForUser(store, userId) {
         && Array.isArray(store.cloudSongs)
 }
 
-function getCloudItemSong(item) {
-    return item && typeof item === 'object' && item.simpleSong && typeof item.simpleSong === 'object'
-        ? item.simpleSong
-        : null
+// 同一匹配曲目可以对应多个云盘文件。文件操作按云盘 ID，音乐详情按曲目 ID。
+export function getCloudFileId(item) {
+    return String(item?.songId?.id ?? item?.songId ?? item?.id ?? item?.simpleSong?.id ?? '')
 }
 
-function getCloudSongId(song) {
-    const id = song?.id
-    return id === undefined || id === null || id === '' ? '' : String(id)
-}
-
-function hasCloudItemCover(item) {
-    return !!getSongCoverUrl(getCloudItemSong(item))
-}
-
-async function hydrateCloudSongDetails(cloudSongs, token) {
-    const ids = []
+async function hydrateCloudSongDetails(cloudSongs, isStillActive) {
     const songsById = new Map()
     for (const item of cloudSongs) {
-        if (hasCloudItemCover(item)) continue
-        const song = getCloudItemSong(item)
-        const songId = getCloudSongId(song)
-        if (!song || !songId || songsById.has(songId)) continue
-        ids.push(songId)
-        songsById.set(songId, song)
+        const song = item?.simpleSong
+        if (song?.id == null || getSongCoverUrl(song)) continue
+        const id = String(song.id)
+        if (!songsById.has(id)) songsById.set(id, [])
+        songsById.get(id).push(song)
     }
-
+    const ids = [...songsById.keys()]
     for (let i = 0; i < ids.length; i += CLOUD_DETAIL_BATCH_SIZE) {
-        if (token !== cloudRefreshToken) return
+        if (!isStillActive()) return
         const batchIds = ids.slice(i, i + CLOUD_DETAIL_BATCH_SIZE)
         try {
             const result = await getSongDetail(batchIds)
+            if (!isStillActive()) return
             const details = Array.isArray(result?.songs) ? result.songs : []
-            details.forEach(detail => {
-                const targetSong = songsById.get(String(detail?.id || ''))
-                mergeSongMetadata(targetSong, detail)
-            })
+            for (const detail of details) {
+                const matches = songsById.get(String(detail?.id))
+                if (matches) for (const song of matches) mergeSongMetadata(song, detail)
+            }
         } catch (error) {
             console.warn('补齐云盘歌曲详情失败:', error)
         }
     }
 }
 
-async function fetchCloudDataSnapshotData() {
-    const token = cloudRefreshToken
-    const result = await getCloudDiskData({
+async function fetchCloudDataSnapshotData(isStillActive) {
+    let firstPage
+    const fetchPage = async params => {
+        const result = await getCloudDiskData({ ...params, timestamp: Date.now() })
+        if (!params.offset) firstPage = result
+        return result
+    }
+    const songs = await loadLibraryPages(fetchPage, isStillActive, {
         limit: 500,
-        offset: 0,
-        timestamp: Date.now(),
+        getId: item => getCloudFileId(item) || item?.fileName,
     })
-
-    const snapshot = buildCloudDataSnapshot(result)
-    await hydrateCloudSongDetails(snapshot.cloudSongs, token)
-    return snapshot
+    if (!songs || !isStillActive()) return null
+    await hydrateCloudSongDetails(songs, isStillActive)
+    return isStillActive() ? buildCloudDataSnapshot(firstPage, songs) : null
 }
 
 export const useCloudStore = defineStore('cloudStore', {
-    state: () => {
-        return {
-            count: null,
-            size: null,
-            maxSize: null,
-            cloudSongs: null,
-            loadedUserId: null,
-            loadedAt: 0,
-        }
-    },
+    state: () => ({
+        count: null,
+        size: null,
+        maxSize: null,
+        cloudSongs: null,
+        loadedUserId: null,
+        loadedAt: 0,
+    }),
     getters: {
         // 按曲目 ID 和云盘 ID 查找；多个文件匹配时保持原列表第一项优先。
         itemsByTrackId(state) {
@@ -146,15 +137,23 @@ export const useCloudStore = defineStore('cloudStore', {
             clearCloudDataState(this)
         },
         applyCloudDataSnapshot(userId, snapshot) {
+            if (snapshot?.requestToken !== cloudRefreshToken || snapshot.userId !== normalizeUserId(userId)) return false
             return applyCloudDataSnapshotToStore(this, userId, snapshot)
         },
-        async fetchCloudDataSnapshot(userId) {
+        async fetchCloudDataSnapshot(userId, signal) {
             const currentUserId = normalizeUserId(userId)
-            if (!currentUserId) return null
+            const userStore = useUserStore()
+            if (!currentUserId || userStore.localOnlyMode) return null
 
+            // 上传后的快照和普通刷新使用同一版本，避免迟到的列表覆盖新状态。
+            const requestToken = ++cloudRefreshToken
+            clearPendingRequest()
+            const isActive = () => !userStore.localOnlyMode && !signal?.aborted && requestToken === cloudRefreshToken
             try {
-                return await fetchCloudDataSnapshotData()
+                const snapshot = await fetchCloudDataSnapshotData(isActive)
+                return snapshot && isActive() ? { ...snapshot, requestToken, userId: currentUserId } : null
             } catch (error) {
+                if (!isActive()) return null
                 console.error('获取云盘数据失败:', error)
                 return null
             }
@@ -169,27 +168,29 @@ export const useCloudStore = defineStore('cloudStore', {
                 this.resetAccountState()
                 return false
             }
-
-            if (!options.force && hasCurrentUserData && maxAge > 0 && now - this.loadedAt < maxAge) {
-                return true
-            }
+            const userStore = useUserStore()
+            if (userStore.localOnlyMode) return false
 
             if (!options.force && pendingCloudDataRequest && pendingCloudDataUserId === currentUserId) {
                 return pendingCloudDataRequest
             }
 
-            if (options.force || this.loadedUserId !== currentUserId) {
+            if (!options.force && hasCurrentUserData && maxAge > 0 && now - this.loadedAt < maxAge) {
+                return true
+            }
+
+            if (this.loadedUserId !== currentUserId) {
                 clearCloudDataState(this)
             }
 
             const requestToken = ++cloudRefreshToken
 
-            const request = fetchCloudDataSnapshotData().then(snapshot => {
-                if (requestToken !== cloudRefreshToken) return false
-
+            const isActive = () => !userStore.localOnlyMode && requestToken === cloudRefreshToken
+            const request = fetchCloudDataSnapshotData(isActive).then(snapshot => {
+                if (!isActive()) return false
                 return applyCloudDataSnapshotToStore(this, currentUserId, snapshot)
             }).catch(error => {
-                if (requestToken !== cloudRefreshToken) return false
+                if (!isActive()) return false
 
                 console.error('获取云盘数据失败:', error)
                 if (!hasCurrentUserData) {
@@ -205,6 +206,6 @@ export const useCloudStore = defineStore('cloudStore', {
             pendingCloudDataRequest = request
             pendingCloudDataUserId = currentUserId
             return request
-        }
+        },
     },
 })

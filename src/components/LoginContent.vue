@@ -66,6 +66,7 @@
   }
 
   watch(() => route.query.mode, () => {
+    if (route.name !== 'account') return
     syncModeFromRoute()
     if (isQrMode.value) {
       loginByQR.value?.checkQR()

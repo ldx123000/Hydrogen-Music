@@ -7,7 +7,7 @@
   import OverflowMarquee from './base/OverflowMarquee.vue'
 
   import { startMusic, pauseMusic, playLast, playNext, changeProgress, changePlayMode, likeSong } from '../utils/player/lazy'
-  import { getDjDetail, subDj } from '../api/dj'
+  import { useDjStore } from '../store/djStore'
   import { useUserStore } from '../store/userStore'
   import { usePlayerStore } from '../store/playerStore'
   import { useOtherStore } from '../store/otherStore'
@@ -22,7 +22,7 @@
   const userStore = useUserStore()
   const playerStore = usePlayerStore()
   const otherStore = useOtherStore()
-  const { currentMusic, playing, progress, playMode, songList, songId, currentIndex, volume, time, playlistWidgetShow, lyricShow, localBase64Img, listInfo, showSongTranslation, widgetState } =storeToRefs(playerStore)
+  const { playing, progress, playMode, songList, songId, currentIndex, volume, time, playlistWidgetShow, lyricShow, localBase64Img, listInfo, showSongTranslation, widgetState } =storeToRefs(playerStore)
   const playlistWidgetLoaded = ref(false)
 
   const sliderDuration = computed(() => {
@@ -70,25 +70,10 @@
   const isInFMMode = computed(() => listInfo.value?.type === 'personalfm')
   const isIntelligenceMode = computed(() => listInfo.value?.type === 'intelligence')
 
-  // 是否为电台(DJ)模式
-  const isDjMode = computed(() => listInfo.value?.type === 'dj')
+  const djStore = useDjStore()
+  const { isDjMode, djRid, djSubed } = storeToRefs(djStore)
+  const { toggleDjSub } = djStore
 
-  // 电台订阅状态
-  const djSubed = ref(false)
-  const djRid = computed(() => (isDjMode.value && listInfo.value?.id) ? listInfo.value.id : null)
-
-  const loadDjSubStatus = async () => {
-    try {
-      if (!djRid.value) return
-      const res = await getDjDetail(djRid.value)
-      const detail = (res && (res.data || res.djRadio)) || res || {}
-      djSubed.value = !!detail.subed
-    } catch (_) {
-      djSubed.value = false
-    }
-  }
-
-  watch(djRid, () => { djSubed.value = false; if (djRid.value) loadDjSubStatus() })
   watch(playlistWidgetShow, (shown) => {
     if (shown) playlistWidgetLoaded.value = true
   })
@@ -113,18 +98,10 @@
   const displayedCurrentSongCoverUrl = useStableImageSource(currentSongCoverUrl)
   const currentSongDisplayName = computed(() => getSongDisplayName(currentSong.value, '', showSongTranslation.value))
 
-  watch(() => volume.value, () => {
-    const normalizedVolume = normalizeSliderVolume(volume.value)
-    if (normalizedVolume !== volume.value) {
-      volume.value = normalizedVolume
-      return
-    }
-    currentMusic.value?.volume?.(normalizedVolume)
-  }, { immediate: true })
-
-  const checkIsLike = computed(() => (id) => {
-    return Array.isArray(userStore.likelist) && userStore.likelist.includes(id)
-  })
+  const checkIsLike = (id) => {
+    if (id === undefined || id === null || id === '') return false
+    return userStore.likelistSet.has(String(id))
+  }
 
   const checkArtist = (artistId) => {
     if (isDjMode.value || isCurrentSirenSong.value || !artistId || !currentSong.value || currentSong.value.type == 'local') return
@@ -144,7 +121,7 @@
     const cur = currentSong.value
     if (!cur) return
     if (isDjMode.value) {
-      const rid = (listInfo.value && listInfo.value.id) || null
+      const rid = djRid.value
       if (!rid) return
       router.push('/mymusic/dj/' + rid)
       playlistWidgetShow.value = false
@@ -167,16 +144,6 @@
         otherStore.addPlaylistShow = true;
     }
   }
-
-  // 订阅/取消订阅 电台
-  const toggleDjSub = async (isSubscribe) => {
-    if (!djRid.value) return
-    try {
-      await subDj(djRid.value, isSubscribe)
-      djSubed.value = !!isSubscribe
-    } catch (_) {}
-  }
-
 </script>
 <template>
   <div class="music-widget">

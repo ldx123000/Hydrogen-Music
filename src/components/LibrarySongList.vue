@@ -57,32 +57,15 @@ const props = defineProps({
 })
 const hoverRowKey = ref(null)
 const recycleScroller = ref(null)
-const rowKeyBySong = new WeakMap()
-let rowKeySeed = 0
-
-const resolveRowKey = (song, songIndex) => {
-    if (song && typeof song == 'object') {
-        let cached = rowKeyBySong.get(song)
-        if (!cached) {
-            rowKeySeed += 1
-            const stableId = String(song.id ?? 'unknown')
-            cached = `library-song-${stableId}-${rowKeySeed}`
-            rowKeyBySong.set(song, cached)
-        }
-        return cached
-    }
-    return `library-song-fallback-${String(song?.id ?? 'unknown')}-${songIndex}`
-}
 
 const scrollerItems = computed(() => {
     const songs = Array.isArray(props.songlist) ? props.songlist : []
     const sourceIndexes = Array.isArray(props.sourceIndexes) ? props.sourceIndexes : []
-    return songs.map((song, songIndex) => ({
-        rowKey: resolveRowKey(song, songIndex),
-        songIndex,
-        sourceIndex: Number.isInteger(sourceIndexes[songIndex]) ? sourceIndexes[songIndex] : songIndex,
-        song,
-    }))
+    return songs.map((song, songIndex) => {
+        const sourceIndex = Number.isInteger(sourceIndexes[songIndex]) ? sourceIndexes[songIndex] : songIndex
+        // 同一对象可能在歌单中出现多次，搜索后仍使用它在播放队列中的位置。
+        return { rowKey: `${song?.id}-${sourceIndex}`, songIndex, sourceIndex, song }
+    })
 })
 const queueSongs = computed(() => (Array.isArray(props.queueSonglist) ? props.queueSonglist : props.songlist))
 const normalizeRouteName = routeName => {
@@ -140,7 +123,7 @@ const play = async (song, index) => {
         if (router.currentRoute.value.fullPath != fullPath) return
     }
     const targetQueueSongs = queueSongs.value || []
-    const targetIndex = (targetQueueSongs || []).findIndex(item => item?.id == song.id)
+    const targetIndex = targetQueueSongs[index]?.id == song.id ? index : targetQueueSongs.findIndex(item => item?.id == song.id)
     await addToList(props.queueListType || router.currentRoute.value.name, targetQueueSongs, props.queueMeta || null, { persist: false })
     await playQueueSelection(song.id, targetIndex >= 0 ? targetIndex : index)
 }
@@ -160,12 +143,14 @@ const togglePlay = async (song, index) => {
 const openMenu = (e, item) => {
     otherStore.contextMenuShow = true
     otherStore.selectedItem = item
-    otherStore.selectedPlaylist = libraryInfo.value
+    const route = router.currentRoute.value
+    const playlist = libraryStore.activePlaylist
+    otherStore.selectedPlaylist = normalizeRouteName(route.name) === 'playlist' && playlist?.id == route.params.id ? playlist : null
 
     if (props.contextMenuMode === 'siren' || item?.source === 'siren') {
         otherStore.selectedPlaylist = null
         otherStore.menuTree = otherStore.tree5
-    } else if (otherStore.selectedPlaylist && otherStore.selectedPlaylist.creator && otherStore.selectedPlaylist.creator.userId == userStore.user.userId) {
+    } else if (userStore.user?.userId != null && otherStore.selectedPlaylist?.creator?.userId == userStore.user.userId) {
         otherStore.menuTree = otherStore.tree1
     } else {
         otherStore.menuTree = otherStore.tree2

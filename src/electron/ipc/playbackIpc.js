@@ -1,7 +1,15 @@
-function registerPlaybackIpc({ ipcMain, app, playlistStore, progressStore }) {
+function registerPlaybackIpc({ ipcMain, app, playlistStore, progressStore, quitAfterSave = () => app.quit() }) {
     function savePlaylist(serialized) {
-        const playlist = typeof serialized === 'string' ? JSON.parse(serialized) : serialized
-        if (!playlist) return
+        let playlist = serialized
+        if (typeof serialized === 'string') {
+            try {
+                playlist = JSON.parse(serialized)
+            } catch (error) {
+                console.warn('解析播放队列负载失败:', error.message)
+                return
+            }
+        }
+        if (!playlist || typeof playlist !== 'object') return
         playlistStore.set('playlist', { ...playlist, updatedAt: Date.now() })
         // 同一毫秒也可能先后收到完整队列和进度。新队列覆盖之前的独立进度。
         progressStore.delete('progress')
@@ -9,6 +17,7 @@ function registerPlaybackIpc({ ipcMain, app, playlistStore, progressStore }) {
 
     ipcMain.on('save-last-playlist', (_event, playlist) => savePlaylist(playlist))
     ipcMain.on('save-last-playback-progress', (_event, state) => {
+        if (!state || typeof state !== 'object') return
         const progress = Number(state.progress)
         const index = Number(state.currentIndex)
         progressStore.set('progress', {
@@ -20,7 +29,7 @@ function registerPlaybackIpc({ ipcMain, app, playlistStore, progressStore }) {
     })
     ipcMain.on('exit-app', (_event, playlist) => {
         savePlaylist(playlist)
-        app.quit()
+        quitAfterSave()
     })
     ipcMain.handle('get-last-playlist', () => {
         const playlist = playlistStore.get('playlist')

@@ -11,14 +11,28 @@ const LEGACY_LOCAL_HIFI_OUTPUT_MODE_MAP = Object.freeze({
     'wasapi-shared': 'shared',
     'wasapi-exclusive': 'exclusive',
 })
-const DEFAULT_SETTINGS = Object.freeze(clonePlain(settingsDefaults.defaultSettings))
+const DEFAULT_SETTINGS = Object.freeze(cloneSettingsObject(settingsDefaults.defaultSettings))
 
-function clonePlain(value) {
-    return JSON.parse(JSON.stringify(value))
+function cloneShortcuts(shortcuts) {
+    return shortcuts.map(item => (item && typeof item === 'object' ? { ...item } : item))
+}
+
+function cloneSettingsObject(value) {
+    const source = value && typeof value === 'object' ? value : {}
+    return {
+        ...source,
+        music: source.music && typeof source.music === 'object' ? { ...source.music } : {},
+        local: {
+            ...(source.local && typeof source.local === 'object' ? source.local : {}),
+            localFolder: Array.isArray(source.local?.localFolder) ? [...source.local.localFolder] : [],
+        },
+        shortcuts: Array.isArray(source.shortcuts) ? cloneShortcuts(source.shortcuts) : [],
+        other: source.other && typeof source.other === 'object' ? { ...source.other } : {},
+    }
 }
 
 export function getDefaultSettings() {
-    return clonePlain(DEFAULT_SETTINGS)
+    return cloneSettingsObject(DEFAULT_SETTINGS)
 }
 
 export function normalizeSearchAssistLimit(value) {
@@ -96,7 +110,7 @@ export function normalizeSettings(settings = {}) {
             ...defaults.local,
             ...(source.local && typeof source.local === 'object' ? source.local : {}),
         },
-        shortcuts: Array.isArray(source.shortcuts) ? clonePlain(source.shortcuts) : defaults.shortcuts,
+        shortcuts: Array.isArray(source.shortcuts) ? cloneShortcuts(source.shortcuts) : defaults.shortcuts,
         other: normalizeOtherSettings({
             ...defaults.other,
             ...(source.other && typeof source.other === 'object' ? source.other : {}),

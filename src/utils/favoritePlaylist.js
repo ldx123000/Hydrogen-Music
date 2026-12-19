@@ -32,3 +32,11 @@ export function resolveFavoritePlaylistMeta(playlists, userId = null) {
 
     return normalizeFavoritePlaylistMeta(favoritePlaylist)
 }
+
+export function withSongLiked(likelist, songId, like) {
+    const ids = Array.isArray(likelist) ? likelist.slice() : []
+    const index = ids.findIndex(id => String(id) === String(songId))
+    if (like && index === -1) ids.unshift(songId)
+    if (!like && index !== -1) ids.splice(index, 1)
+    return ids
+}

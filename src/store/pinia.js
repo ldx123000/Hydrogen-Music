@@ -4,7 +4,8 @@ import { persistPlayerStore } from '../shared/playerPersistence'
 import { persistSelectedFields } from '../shared/storePersistence'
 
 const pinia = createPinia()
-const app = createApp()
+// Pinia 仅在 install 到 Vue 应用实例后才激活插件；这里预绑定确保模块顶层与单测中立即生效。
+const app = createApp({})
 
 pinia.use(({ store, options }) => options.persistFields
     ? persistSelectedFields(store, options.persistFields, watch)

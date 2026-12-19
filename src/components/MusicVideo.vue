@@ -64,12 +64,17 @@ const clearCurrentVideoStreams = () => {
 };
 
 const getPlayUrlQualityOptions = data => {
-    return (
-        data.accept_description ||
-        (Array.isArray(data.support_formats)
-            ? data.support_formats.map(f => f.display_desc || f.new_description || f.description).filter(Boolean)
-            : null)
-    );
+    const formats = Array.isArray(data.support_formats) ? data.support_formats : [];
+    if (data.accept_description?.length) {
+        return data.accept_description.map((label, index) => ({
+            label,
+            id: data.accept_quality?.[index] ?? formats[index]?.quality,
+        }));
+    }
+    return formats.map(f => ({
+        label: f.display_desc || f.new_description || f.description,
+        id: f.quality,
+    })).filter(option => option.label);
 };
 
 const getPlayUrlVideoStreams = data => {
@@ -79,10 +84,12 @@ const getPlayUrlVideoStreams = data => {
 };
 
 const fetchBiliPlayUrlData = async cid => {
+    const selection = selectedInfo.value;
     const videoData = await requestTrustedResource(BILI_PLAYURL_API, {
         headers,
         params: { bvid: selectedInfo.value.bvid, cid, fourk: 1, fnval: 80 },
     });
+    if (selection !== selectedInfo.value) return null;
     if (videoData?.code === 0 && videoData.data) return videoData.data;
 
     clearCurrentVideoStreams();
@@ -92,19 +99,27 @@ const fetchBiliPlayUrlData = async cid => {
 
 const applyBiliPlayUrlData = (data, { includeVideo = true, updateDuration = false } = {}) => {
     if (!data || !currentVideoInfo.value) return;
-    currentVideoInfo.value.quality = getPlayUrlQualityOptions(data);
+    const options = getPlayUrlQualityOptions(data);
+    currentVideoInfo.value.quality = options.map(option => option.label);
+    currentVideoInfo.value.qualityIds = options.map(option => option.id);
     if (includeVideo) currentVideoInfo.value.video = getPlayUrlVideoStreams(data);
     if (updateDuration) {
         currentVideoInfo.value.duration = (data.dash && data.dash.duration) || currentVideoInfo.value.duration;
     }
 };
 
+let qrSessionToken = 0;
+let qrPollingInFlight = false;
+let qrPollFailureCount = 0;
+const MAX_QR_POLL_FAILURES = 3;
+
 const loginOrLogout = () => {
     if (!userStore.biliUser) {
         toLogin.value = true;
         if (qrKey.value) {
-            checkQRCode().then(code => {
-                if (code == -4 || code == -5) checkInterval();
+            checkQRCode().then(result => {
+                if (!toLogin.value) return;
+                if (result && (result.code === 86101 || result.code === 86090)) checkInterval();
                 else getQRCode();
             });
         } else {
@@ -118,14 +133,20 @@ const loginOrLogout = () => {
     }
 };
 const clearQRCodeTimer = () => {
+    qrSessionToken += 1;
+    qrPollingInFlight = false;
+    qrPollFailureCount = 0;
     if (!checkQRTimer.value) return;
     clearInterval(checkQRTimer.value);
     checkQRTimer.value = null;
 };
 const getQRCode = () => {
+    clearQRCodeTimer();
+    const token = qrSessionToken;
     requestTrustedResource('https://passport.bilibili.com/x/passport-login/web/qrcode/generate', { headers })
         .then(result => {
-            if (result.code === 0) {
+            if (token !== qrSessionToken || !toLogin.value) return;
+            if (result?.code === 0 && result.data?.qrcode_key) {
                 qrKey.value = result.data.qrcode_key;
                 let opts = {
                     errorCorrectionLevel: 'Q',
@@ -138,20 +159,27 @@ const getQRCode = () => {
                     },
                 };
                 QRCode.toDataURL(result.data.url, opts, (err, url) => {
-                    if (err) throw err;
+                    if (token !== qrSessionToken) return;
+                    if (err) {
+                        console.error('渲染二维码失败:', err);
+                        return;
+                    }
                     qrcodeImg.value = url;
                 });
+                checkInterval(token);
             } else {
                 console.error('生成二维码失败:', result);
+                noticeOpen('获取二维码失败，请稍后重试', 2);
             }
         })
         .catch(error => {
+            if (token !== qrSessionToken) return;
             console.error('请求二维码失败:', error);
+            noticeOpen('获取二维码失败，请检查网络', 2);
         });
-    clearQRCodeTimer();
-    checkInterval();
 };
 const checkQRCode = async () => {
+    if (!qrKey.value) return null;
     try {
         const result = await requestTrustedResource('https://passport.bilibili.com/x/passport-login/web/qrcode/poll', {
             method: 'GET',
@@ -160,7 +188,7 @@ const checkQRCode = async () => {
                 qrcode_key: qrKey.value,
             },
         });
-        if (result.code === 0) {
+        if (result?.code === 0) {
             return result.data;
         }
         return null;
@@ -169,34 +197,42 @@ const checkQRCode = async () => {
         return null;
     }
 };
-const checkInterval = () => {
-    clearQRCodeTimer();
+const checkInterval = (token = qrSessionToken) => {
+    if (checkQRTimer.value) {
+        clearInterval(checkQRTimer.value);
+        checkQRTimer.value = null;
+    }
     checkQRTimer.value = setInterval(() => {
-        checkQRCode().then(result => {
-            if (!result) {
-                getQRCode();
-                return;
-            }
+        if (token !== qrSessionToken || !toLogin.value || qrPollingInFlight) return;
+        qrPollingInFlight = true;
+        checkQRCode()
+            .then(result => {
+                if (token !== qrSessionToken || !toLogin.value) return;
+                if (!result) {
+                    qrPollFailureCount += 1;
+                    if (qrPollFailureCount >= MAX_QR_POLL_FAILURES) {
+                        clearQRCodeTimer();
+                        noticeOpen('二维码状态检查失败，请重新打开登录', 2);
+                    }
+                    return;
+                }
 
-            if (result.code === 86101) {
-                // 未扫码，继续等待
-                return;
-            } else if (result.code === 86090) {
-                // 已扫码未确认，继续等待
-                return;
-            } else if (result.code === 86038) {
-                // 二维码已失效，重新获取
-                getQRCode();
-                return;
-            } else if (result.code === 0) {
-                // 登录成功
-                loginHandle(result);
-            } else {
-                // 其他状态码，重新获取二维码
-                console.warn('未知状态码:', result.code);
-                getQRCode();
-            }
-        });
+                qrPollFailureCount = 0;
+                if (result.code === 86101 || result.code === 86090) {
+                    return;
+                } else if (result.code === 86038) {
+                    getQRCode();
+                    return;
+                } else if (result.code === 0) {
+                    loginHandle(result);
+                } else {
+                    console.warn('未知状态码:', result.code);
+                    getQRCode();
+                }
+            })
+            .finally(() => {
+                qrPollingInFlight = false;
+            });
     }, 3000);
 };
 const loginHandle = async data => {
@@ -247,19 +283,23 @@ const search = async () => {
         let bv = checkUrl();
         if (bv) {
             setDefault();
+            currentVideoInfo.value = null;
             selectedInfo.value = { bvid: bv };
+            const selection = selectedInfo.value;
             applyBiliCookieToHeaders();
             const videoInfo = await requestTrustedResource('https://api.bilibili.com/x/web-interface/view', { headers, params: { bvid: bv } });
+            if (selection !== selectedInfo.value) return;
             if (videoInfo.code == 0) {
                 currentVideoInfo.value = videoInfo.data;
                 const playUrlData = await fetchBiliPlayUrlData(currentVideoInfo.value.cid);
-                if (!playUrlData) return;
+                if (!playUrlData || selection !== selectedInfo.value) return;
                 applyBiliPlayUrlData(playUrlData, {
                     includeVideo: currentVideoInfo.value.pages.length == 1,
                 });
                 if (currentVideoInfo.value.pages.length == 1) {
                     selectedInfo.value.part = currentVideoInfo.value.cid;
                 }
+                return selection;
             } else noticeOpen('获取视频失败', 3);
         } else {
             noticeOpen('请输入正确的链接或BV号！', 2);
@@ -267,9 +307,9 @@ const search = async () => {
     }
 };
 const checkUrl = () => {
-    if (videoUrl.value.indexOf('video/BV') != -1) return videoUrl.value.split('/')[4];
-    else if (videoUrl.value.indexOf('BV') != -1 && videoUrl.value[0] == 'B') return videoUrl.value;
-    else return false;
+    const raw = String(videoUrl.value || '').trim();
+    const match = raw.match(/BV[0-9A-Za-z]+/);
+    return match ? match[0] : false;
 };
 const setDefault = () => {
     musicTiming.value = 0;
@@ -278,11 +318,14 @@ const setDefault = () => {
 };
 const selectPart = async cid => {
     setDefault();
-    selectedInfo.value.part = cid;
+    selectedInfo.value = { ...selectedInfo.value, part: cid };
+    const selection = selectedInfo.value;
+    clearCurrentVideoStreams();
     applyBiliCookieToHeaders();
     const playUrlData = await fetchBiliPlayUrlData(cid);
-    if (!playUrlData) return;
+    if (!playUrlData || selection !== selectedInfo.value) return;
     applyBiliPlayUrlData(playUrlData, { updateDuration: true });
+    return selection;
 };
 const selectQuality = (item, index) => {
     if (!hasStoredBiliSession()) {
@@ -290,7 +333,7 @@ const selectQuality = (item, index) => {
             noticeOpen('该清晰度需要登录账号', 2);
             return;
         }
-    } else if (!userStore.biliUser.vipStatus) {
+    } else if (!userStore.biliUser?.vipStatus) {
         if (item != '流畅 360P' && item != '清晰 480P' && item != '高清 720P' && item != '高清 1080P') {
             noticeOpen('该清晰度需要大会员', 2);
             return;
@@ -355,31 +398,31 @@ const addConfirm = () => {
 };
 const addVideo = async flag => {
     if (!flag) return;
-    isDownloading.value = true;
-    noticeOpen('开始添加，请稍后', 2);
-    applyBiliCookieToHeaders();
-    let urlIndex = selectedInfo.value.qn - (currentVideoInfo.value.quality.length - currentVideoInfo.value.video.length / 2)
-    if (urlIndex < 0) urlIndex = 0
-
-    // 优先选择 AVC 编码的视频源（若同清晰度存在 avc 与 hevc）
-    let videoList = currentVideoInfo.value.video || []
-    let chosen = videoList[urlIndex] || videoList[0]
-    if (!chosen && videoList.length === 0) {
-        noticeOpen('未获取到可下载的视频源', 2)
-        isDownloading.value = false
-        return
+    const { video, quality, qualityIds } = currentVideoInfo.value || {};
+    const { qn, quality: label } = selectedInfo.value;
+    const index = label && quality?.[qn] === label ? qn : quality?.indexOf(label);
+    const streams = video || [];
+    // 同一画质可能有多种编码，优先按接口给出的画质 ID 匹配。
+    let targetId = qualityIds?.[index];
+    if (targetId == null && index >= 0) {
+        const ids = [...new Set(streams.map(stream => stream.id))];
+        if (ids.length === quality.length) targetId = ids[index];
     }
-    // 在相同清晰度（相同 id）里优先选择 avc1
-    try {
-        const targetId = chosen && chosen.id
-        const avcCandidate = videoList.find(v => v && v.id === targetId && v.codecs && v.codecs.toLowerCase().includes('avc1'))
-        if (avcCandidate) chosen = avcCandidate
-    } catch (e) {
-        console.warn('选择AVC候选源时出错，使用默认源:', e)
+    const candidates = targetId == null ? [] : streams.filter(stream => String(stream.id) === String(targetId));
+    const chosen = candidates.find(stream => stream.codecs?.toLowerCase().includes('avc1')) || candidates[0];
+    if (!chosen) {
+        noticeOpen('未获取到可下载的视频源', 2);
+        return;
     }
 
     const finalUrl = chosen.baseUrl || chosen.base_url || chosen.url
     const finalCodec = (chosen.codecs || '').toLowerCase()
+
+    const targetSongId = addMusicVideo.value?.id;
+    if (!targetSongId) return;
+    isDownloading.value = true;
+    noticeOpen('开始添加，请稍后', 2);
+    applyBiliCookieToHeaders();
 
     windowApi
         .getBiliVideo({
@@ -387,11 +430,11 @@ const addVideo = async flag => {
             option: {
                 headers,
                 params: {
-                    id: addMusicVideo.value.id,
+                    id: targetSongId,
                     bv: selectedInfo.value.bvid,
                     cid: selectedInfo.value.part,
                     quality: selectedInfo.value.quality,
-                    qn: selectedInfo.value.qn,
+                    qn: index,
                     codec: finalCodec,
                     timing: JSON.stringify(timingList.value),
                 },
@@ -410,15 +453,19 @@ const addVideo = async flag => {
                 return;
             } else if (result == 'success') {
                 noticeOpen('添加成功', 2);
-                invalidateStoredMusicVideoVerifyCache(addMusicVideo.value.id);
-                if (songId.value == addMusicVideo.value.id) {
-                    await loadMusicVideo(addMusicVideo.value.id);
-                    // 立即重新检查当前歌曲的视频状态
+                invalidateStoredMusicVideoVerifyCache(targetSongId);
+                if (songId.value == targetSongId) {
+                    await loadMusicVideo(targetSongId);
                     checkCurrentSongVideo();
                 }
-                addMusicVideo.value = null;
+                if (addMusicVideo.value?.id === targetSongId) addMusicVideo.value = null;
             }
             progress.value = 0;
+        })
+        .catch(() => {
+            isDownloading.value = false;
+            progress.value = 0;
+            noticeOpen('添加失败', 2);
         });
 };
 const cancelDownload = () => {
@@ -448,44 +495,51 @@ const deleteConfirm = () => {
     }
 };
 const deleteVideo = flag => {
-    if (flag) {
-        windowApi.deleteMusicVideo(addMusicVideo.value.id).then(async result => {
+    const targetSongId = addMusicVideo.value?.id;
+    if (flag && targetSongId) {
+        windowApi.deleteMusicVideo(targetSongId).then(async result => {
             if (result) {
-                invalidateStoredMusicVideoVerifyCache(addMusicVideo.value.id);
+                invalidateStoredMusicVideoVerifyCache(targetSongId);
                 noticeOpen('删除成功', 2);
                 setDefault();
                 currentVideoInfo.value = null;
                 selectedInfo.value = {};
                 videoUrl.value = null;
-                addMusicVideo.value.isSave = false;
+                if (addMusicVideo.value?.id === targetSongId) addMusicVideo.value.isSave = false;
 
                 // 如果删除的视频正好是当前播放歌曲的视频，立即清理
-                if (songId.value == addMusicVideo.value.id) {
+                if (songId.value == targetSongId) {
                     await unloadMusicVideo();
-                    // 立即重新检查当前歌曲的视频状态
                     checkCurrentSongVideo();
                 }
             } else noticeOpen('删除失败', 2);
+        }).catch(() => {
+            noticeOpen('删除失败', 2);
         });
     }
 };
 const loadData = () => {
-    if (addMusicVideo.value != null) {
-        windowApi.musicVideoIsExists({ id: addMusicVideo.value.id, method: 'get' }).then(result => {
-            if (result) {
-                addMusicVideo.value.isSave = true;
-                videoUrl.value = result.data.bv;
-                search().then(() => {
-                    selectPart(result.data.cid);
-                    timingList.value = result.data.timing;
-                });
-                selectedInfo.value = {
-                    bvid: result.data.bv,
-                    quality: result.data.quality,
-                    qn: result.data.qn,
-                };
+    const initialSelection = selectedInfo.value;
+    const targetSongId = addMusicVideo.value?.id;
+    if (targetSongId != null) {
+        windowApi.musicVideoIsExists({ id: targetSongId, method: 'get' }).then(async result => {
+            if (!result || selectedInfo.value !== initialSelection || addMusicVideo.value?.id !== targetSongId) return;
+            addMusicVideo.value.isSave = true;
+            videoUrl.value = result.data.bv;
+            const selection = await search();
+            if (selection !== selectedInfo.value || addMusicVideo.value?.id !== targetSongId) return;
+            if (result.data.cid && result.data.cid !== selection.part) {
+                const part = await selectPart(result.data.cid);
+                if (part !== selectedInfo.value || addMusicVideo.value?.id !== targetSongId) return;
             }
-        });
+            timingList.value = result.data.timing;
+            selectedInfo.value = {
+                ...selectedInfo.value,
+                bvid: result.data.bv,
+                quality: result.data.quality,
+                qn: result.data.qn,
+            };
+        }).catch(() => {});
     }
 };
 const removeDownloadVideoProgressListener = windowApi.downloadVideoProgress((event, value) => {

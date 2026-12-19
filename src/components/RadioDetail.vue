@@ -1,23 +1,30 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
-import { onBeforeRouteUpdate, useRouter } from 'vue-router'
+import { ref, computed, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { getDjDetail, getDjPrograms } from '../api/dj'
 import { usePlayerStore } from '../store/playerStore'
+import { useDjStore } from '../store/djStore'
 import { playAll } from '../utils/player/lazy'
+import { loadLibraryPages } from '../utils/libraryPages'
 import LibrarySongList from './LibrarySongList.vue'
 
 const router = useRouter()
 const playerStore = usePlayerStore()
+const djStore = useDjStore()
 
 const loading = ref(false)
 const error = ref(null)
 const radioInfo = ref(null)
 const programSongs = ref([])
+let detailLoadToken = 0
 // 介绍弹层开关，保持与歌单详情一致
 const introduceDetailShow = ref(false)
 const introduceDetailShowDelay = ref(false)
 
-const rid = computed(() => router.currentRoute.value.params.id)
+const rid = computed(() => {
+  const route = router.currentRoute.value
+  return route.name === 'dj' ? route.params.id : null
+})
 
 const coverImg = computed(() => {
   const url = radioInfo.value?.picUrl || radioInfo.value?.intervenePicUrl || ''
@@ -30,99 +37,86 @@ const radioName = computed(() => radioInfo.value?.name || '电台')
 const radioDesc = computed(() => radioInfo.value?.desc || radioInfo.value?.rcmdtext || '暂无描述')
 const subCount = computed(() => radioInfo.value?.subCount || 0)
 
-function convertPrograms(arr) {
+watch(() => djStore.subscriptionChange, ({ rid: changedId, subscribe }) => {
+  const info = radioInfo.value
+  if (!info || changedId != rid.value || info.subed === subscribe) return
+  info.subed = subscribe
+  info.subCount = Math.max(0, Number(subCount.value) + (subscribe ? 1 : -1))
+})
+
+function convertPrograms(arr, radioId) {
   return arr.map(p => {
     const mainSong = p?.mainSong || {}
     const al = mainSong.album || mainSong.al || {}
     // 保底封面：优先节目封面
-    const cover = p.coverUrl || p.blurCoverUrl || al.picUrl || null
-    if (!mainSong.al) mainSong.al = {}
-    if (!mainSong.al.picUrl && cover) mainSong.al.picUrl = cover
+    const cover = p?.coverUrl || p?.blurCoverUrl || al.picUrl || null
     return {
       id: mainSong.id,
       name: mainSong.name,
       ar: mainSong.artists || mainSong.ar || [],
-      al: mainSong.album || mainSong.al || {},
+      al: !al.picUrl && cover ? { ...al, picUrl: cover } : al,
       dt: mainSong.duration || mainSong.dt || 0,
       duration: mainSong.duration || mainSong.dt || 0,
       type: 'dj',
       playable: true,
       coverUrl: cover,
-      programId: p.id,
-      programName: p.name,
-      programDesc: p.description || p.desc || ''
+      radioId,
+      programId: p?.id,
+      programName: p?.name,
+      programDesc: p?.description || p?.desc || ''
     }
   })
 }
 
 // 一次性加载全部节目（取消懒加载）
-async function loadAllPrograms(radioId) {
-  programSongs.value = []
-  const pageLimit = 100
-  let offset = 0
-  // 以 programCount 为上限，逐页取齐
-  while (true) {
-    const res = await getDjPrograms(Number(radioId), { limit: pageLimit, offset })
-    const arr = res?.programs || res?.data || []
-    if (!arr.length) break
-    programSongs.value = programSongs.value.concat(convertPrograms(arr))
-    offset += arr.length
-    if (arr.length < pageLimit) break
-    if (radioInfo.value?.programCount && programSongs.value.length >= radioInfo.value.programCount) break
+async function loadAllPrograms(radioId, token) {
+  const fetchPage = async params => {
+    const res = await getDjPrograms(Number(radioId), params)
+    const programs = res?.programs ?? res?.data
+    if ((res?.code != null && res.code !== 200) || !Array.isArray(programs)) {
+      throw new Error(res?.message || '加载电台节目失败')
+    }
+    return {
+      data: convertPrograms(programs, radioId),
+      more: res.more ?? res.hasMore,
+      count: res.count ?? (radioInfo.value?.programCount || undefined),
+    }
   }
+  const isActive = () => token === detailLoadToken
+  const songs = await loadLibraryPages(fetchPage, isActive, { getId: song => song.programId })
+  // 缺少音频的节目仍计入接口偏移量，但不能加入播放队列。
+  if (songs && isActive()) programSongs.value = songs.filter(song => song.id)
 }
 
-async function loadDetailFor(radioId) {
+watch(rid, async (radioId, _, onCleanup) => {
   if (!radioId) return
+  const token = ++detailLoadToken
+  onCleanup(() => { detailLoadToken++ })
   loading.value = true
   error.value = null
   radioInfo.value = null
   programSongs.value = []
   try {
-    const requestRid = String(radioId)
-    const detail = await getDjDetail(Number(requestRid))
-    radioInfo.value = detail?.data || detail?.djRadio || detail || null
-    await loadAllPrograms(requestRid)
-  } catch (e) {
+    const detail = await getDjDetail(Number(radioId))
+    if (token !== detailLoadToken) return
+    if (!detail || (detail.code != null && detail.code !== 200)) {
+      throw new Error(detail?.message || '加载电台详情失败')
+    }
+    radioInfo.value = detail.data || detail.djRadio || detail
+    await loadAllPrograms(radioId, token)
+  } catch {
+    if (token !== detailLoadToken) return
     error.value = '加载电台详情失败'
   } finally {
-    loading.value = false
+    if (token === detailLoadToken) loading.value = false
   }
-}
-
-onMounted(async () => { await loadDetailFor(rid.value) })
-onBeforeRouteUpdate(async (to, from, next) => {
-  await loadDetailFor(to.params.id)
-  next()
-  const scroller = document.getElementById('libraryScroll')
-  if (scroller) scroller.scrollTop = 0
-})
+}, { immediate: true })
 
 // 播放全部节目（从第一期开始）
 const onPlayAll = () => {
   if (!programSongs.value?.length) return
-  // 如果尚未加载完，先把剩余节目全部取齐，再一次性加入播放列表
-  const ensureAll = async () => {
-    if (finished.value) return programSongs.value
-    let list = []
-    // 从当前 offset 继续拉取到结束
-    let offset = currentOffset
-    while (!finished.value) {
-      const res = await getDjPrograms(rid.value, { limit: pageSize, offset })
-      const arr = res?.programs || res?.data || []
-      if (!arr.length) { finished.value = true; break }
-      list = list.concat(convertPrograms(arr))
-      offset += arr.length
-      if (arr.length < pageSize) { finished.value = true; break }
-      if (radioInfo.value?.programCount && (programSongs.value.length + list.length) >= radioInfo.value.programCount) { finished.value = true; break }
-    }
-    // 返回汇总后的完整数组（已包含首屏）
-    return programSongs.value.concat(list)
-  }
-  ensureAll().then(fullList => {
-    playAll('dj', fullList)
-    playerStore.listInfo = { id: rid.value, type: 'dj', name: radioName.value }
-  })
+  playAll('dj', programSongs.value, { id: rid.value })
+  playerStore.listInfo = { id: rid.value, type: 'dj', name: radioName.value }
 }
 
 // 介绍弹层动画钩子（与歌单详情保持一致）

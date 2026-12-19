@@ -1,7 +1,6 @@
-import { getCookie, isLogin } from './authority'
+import { buildAuthCookieString, isLogin } from './authority'
 import { isSirenSong } from './siren'
 
-const AUTH_COOKIE_KEYS = ['MUSIC_U', 'MUSIC_A_T', 'MUSIC_R_T', '__csrf']
 const MIN_REPORT_SECONDS = 3
 const IMMEDIATE_PLAY_LOG_DELAY_MS = 400
 const SOURCE_BY_LIST_TYPE = Object.freeze({
@@ -32,13 +31,6 @@ function isReportableNcmSong(song) {
     if (song.type === 'local') return false
     if (isSirenSong(song)) return false
     return !!normalizeSongId(song.id)
-}
-
-function buildAuthCookieString() {
-    return AUTH_COOKIE_KEYS.map(key => {
-        const value = getCookie(key)
-        return value ? `${key}=${value}` : ''
-    }).filter(Boolean).join('; ')
 }
 
 function resolveSourceContext(listInfo = {}) {

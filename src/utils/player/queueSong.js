@@ -118,6 +118,7 @@ export function normalizeQueueSong(song) {
         'albumName',
         'artist',
         'artistsName',
+        'radioId',
         'programId',
         'programID',
         'programid',

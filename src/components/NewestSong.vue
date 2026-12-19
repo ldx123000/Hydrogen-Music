@@ -12,28 +12,43 @@
   const { songId, playing, showSongTranslation } = storeToRefs(playerStore)
   const newestSongList = ref()
   let newestSongLoaded = false
+  let newestSongLoading = false
 
   onActivated(() => {
-      if (newestSongLoaded && Array.isArray(newestSongList.value) && newestSongList.value.length > 0) return
+      if (newestSongLoading || (newestSongLoaded && Array.isArray(newestSongList.value) && newestSongList.value.length > 0)) return
       //参数:limit限制数量，默认为10
-      loadData(10)
+      void loadData(10)
   })
   async function loadData(limit) {
-    const listData = await getNewestSong(limit)
-    newestSongList.value = listData.result
-    newestSongLoaded = true
+    newestSongLoading = true
+    try {
+      const listData = await getNewestSong(limit)
+      if (Array.isArray(listData?.result)) {
+        newestSongList.value = listData.result
+        newestSongLoaded = listData.result.length > 0
+      }
+    } catch (err) {
+      console.warn('获取最新歌曲失败:', err)
+    } finally {
+      newestSongLoading = false
+    }
   }
   const getImgUrl = (item) => {
-    let img = item.picUrl || item.blurPicUrl
+    const img = item?.picUrl || item?.blurPicUrl
+    if (!img) return ''
     return img.replace('http://', 'https://') + '?param=90y90'
   }
   const play = async (song) => {
-    let picUrl = {
-        picUrl: song.picUrl
+    if (!song) return
+    const nextSong = {
+      ...song,
+      al: {
+        ...(song.al || {}),
+        picUrl: song.picUrl || song.al?.picUrl || '',
+      },
+      ar: song.song?.artists || song.ar || [],
     }
-    song.al = picUrl
-    song.ar = song.song.artists
-    await addToNext(song, true)
+    await addToNext(nextSong, true)
   }
   const togglePlay = async (song) => {
     if (songId.value === song.id) {
@@ -61,7 +76,7 @@
                 <div class="song-other">
                     <div class="song-name">{{getSongDisplayName(item, '', showSongTranslation)}}</div>
                     <div class="song-author">
-                        <span @click="checkArtist(singer.id)" v-for="(singer, index) in item.song.artists">{{singer.name}}{{index == item.song.artists.length -1 ? '' : '/'}}</span>
+                        <span @click="checkArtist(singer.id)" v-for="(singer, index) in (item.song?.artists || [])">{{singer.name}}{{index == (item.song?.artists?.length || 0) - 1 ? '' : '/'}}</span>
                     </div>
                 </div>
             </div>

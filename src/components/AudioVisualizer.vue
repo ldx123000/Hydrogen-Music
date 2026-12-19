@@ -91,6 +91,11 @@ function disconnectMediaStreamSource() {
     if (mediaStreamSource) {
         try { mediaStreamSource.disconnect() } catch (_) {}
     }
+    if (mediaStream && typeof mediaStream.getTracks === 'function') {
+        for (const track of mediaStream.getTracks()) {
+            try { track.stop() } catch (_) {}
+        }
+    }
     mediaStreamSource = null
     mediaStream = null
 }
@@ -404,10 +409,12 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-    removeVisibilityListener()
+    removeVisibilityListener?.()
+    removeVisibilityListener = null
     windowVisible.value = false
     stop()
     resetAnalyser()
+    bars = []
     if (resizeObserver) {
         resizeObserver.disconnect()
         resizeObserver = null

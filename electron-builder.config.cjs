@@ -74,12 +74,11 @@ function shouldExcludeLinuxOnlyDependencies() {
 
 const BASE_FILE_PATTERNS = [
   'background.js',
-  'desktop-lyric.html',
-  'index.html',
   'dist/**/*',
   'src/assets/icon/**/*',
   'src/electron/**/*',
   'src/shared/cookies.mjs',
+  'src/shared/logSanitizer.mjs',
   'src/shared/lrc.mjs',
   'src/shared/settingsDefaults.json',
   'src/shared/settingsSchema.mjs',
@@ -116,8 +115,6 @@ const BASE_FILE_PATTERNS = [
 ];
 
 const LINUX_ONLY_DEPENDENCY_EXCLUDES = [
-  '!**/node_modules/dbus-next',
-  '!**/node_modules/dbus-next/**/*',
   '!**/node_modules/mpris-service',
   '!**/node_modules/mpris-service/**/*',
   '!**/node_modules/abstract-socket',
@@ -138,14 +135,15 @@ const MPV_RESOURCE_ROOT = path.resolve(__dirname, 'resources', 'mpv');
 function getMpvExtraResourcesForPlatform(platform) {
   if (!fs.existsSync(MPV_RESOURCE_ROOT)) return [];
 
-  const platformDirs = fs.readdirSync(MPV_RESOURCE_ROOT, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && (entry.name === platform || entry.name.startsWith(`${platform}-`)))
-    .map((entry) => entry.name);
+  const target = `${platform}-\${arch}`;
+  const hasPlatformDir = fs.readdirSync(MPV_RESOURCE_ROOT, { withFileTypes: true })
+    .some((entry) => entry.isDirectory() && (entry.name === platform || entry.name.startsWith(`${platform}-`)));
+  if (!hasPlatformDir) return [];
 
-  return platformDirs.map((name) => ({
-    from: path.join(MPV_RESOURCE_ROOT, name),
-    to: path.posix.join('mpv', name),
-  }));
+  return [{
+    from: path.join(MPV_RESOURCE_ROOT, target),
+    to: path.posix.join('mpv', target),
+  }];
 }
 
 function getFfmpegExtraResourcesForPlatform(platform) {

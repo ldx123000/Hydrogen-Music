@@ -30,6 +30,7 @@ export function getSongAssetKey(song) {
         return sirenId ? `siren:${sirenId}` : ''
     }
     const songId = song.id || song.songId || song.musicId
+    if (song.hmCloudId) return `cloud:${song.hmCloudId}:${songId}`
     return songId ? `song:${songId}` : ''
 }
 
@@ -120,16 +121,18 @@ async function prefetchPlaybackUrl(song, preferredQuality) {
     return resolveTrackByQualityPreference(song.id, quality)
 }
 
-async function prefetchRemoteAssets(song, options) {
+function prefetchRemoteAssets(song, key, options) {
     const siren = isSirenSong(song)
-    // 图片解码、播放地址和歌词互不依赖。歌词可用时立即交给播放端。
+    // 封面和播放地址独立缓存，歌词命中后仍需检查音质、地址有效期和图片加载结果。
     if (siren) preloadCover(song, options)
     else {
         void hydrateRemoteSongMetadata(song).then(() => preloadCover(song, options))
         void prefetchPlaybackUrl(song, options.quality).catch(error => console.warn('预取播放地址失败:', error))
     }
-    const lyric = siren ? await getSirenLyric(song) : await getLyricWithCloudFallback(song)
-    return { lyric: normalizeLyricPayload(lyric), hasLyric: true }
+    return assets.load(key, async () => {
+        const lyric = siren ? await getSirenLyric(song) : await getLyricWithCloudFallback(song)
+        return { lyric: normalizeLyricPayload(lyric), hasLyric: true }
+    }, options.force)
 }
 
 export function getPrefetchedSongAssets(song) {
@@ -141,7 +144,7 @@ export function prefetchSongAssets(song, options = {}) {
     if (!key) return Promise.resolve(null)
     return runIdleTask(() => song.type === 'local'
         ? loadLocalSongAssets(song, options.force)
-        : assets.load(key, () => prefetchRemoteAssets(song, options), options.force),
+        : prefetchRemoteAssets(song, key, options),
     { immediate: options.immediate === true, timeout: 1800, fallbackDelay: 300 }).catch(error => {
         console.warn('预加载歌曲资源失败:', error)
         return null
