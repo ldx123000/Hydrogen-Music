@@ -14,6 +14,8 @@ on:
         default: release
         required: true
   push:
+    # GitHub skips path filters for tags. Releases use the checked-in MPV archives.
+    branches: ['**']
     paths:
       - '.github/workflows/build-mpv-audio-only.yml'
       - 'resources/mpv/README.md'
@@ -129,7 +131,7 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             autoconf
@@ -138,17 +140,16 @@ jobs:
             git
             libtool
             make
-            mingw-w64-x86_64-meson
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-fontconfig
-            mingw-w64-x86_64-freetype
-            mingw-w64-x86_64-fribidi
-            mingw-w64-x86_64-harfbuzz
-            mingw-w64-x86_64-nasm
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-yasm
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-fontconfig
+            mingw-w64-ucrt-x86_64-freetype
+            mingw-w64-ucrt-x86_64-fribidi
+            mingw-w64-ucrt-x86_64-harfbuzz
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-toolchain
             zip
 
       - name: Build

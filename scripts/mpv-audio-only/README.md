@@ -24,7 +24,7 @@ bash scripts/mpv-audio-only/build-linux-x64.sh
 # macOS Apple Silicon
 bash scripts/mpv-audio-only/build-darwin-arm64.sh
 
-# Windows x64，需要在 MSYS2 MINGW64 shell 中运行
+# Windows x64，在 MSYS2 UCRT64 shell 中运行，使用 NASM
 bash scripts/mpv-audio-only/build-win32-x64.sh
 ```
 
@@ -43,7 +43,7 @@ MPV_REF=master FFMPEG_REF=master bash scripts/mpv-audio-only/build-linux-x64.sh
 
 ## GitHub Actions
 
-`.github/workflows/build-mpv-audio-only.yml` 会在这些文件变化后自动构建三端 MPV：
+`.github/workflows/build-mpv-audio-only.yml` 会在分支推送或 PR 涉及以下文件时自动构建三端 MPV。推送版本标签时，发行工作流直接打包仓库中已有的 MPV 运行时。
 
 - `.github/workflows/build-mpv-audio-only.yml`
 - `resources/mpv/README.md`

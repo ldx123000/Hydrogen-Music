@@ -4,7 +4,7 @@ set -euo pipefail
 case "${MSYSTEM:-}" in
   MINGW64|UCRT64) ;;
   CLANG64)
-    echo "build-win32-x64.sh should run inside an MSYS2 MINGW64 shell." >&2
+    echo "build-win32-x64.sh should run inside an MSYS2 UCRT64 shell." >&2
     echo "CLANG64 uses libc++, but mpv-build currently appends -lstdc++ for FFmpeg." >&2
     exit 1
     ;;
@@ -59,7 +59,7 @@ is_windows_system_dll() {
   case "$name" in
     api-ms-*.dll|ext-ms-*.dll) return 0 ;;
     advapi32.dll|avrt.dll|bcrypt.dll|comctl32.dll|comdlg32.dll|crypt32.dll) return 0 ;;
-    dwmapi.dll|gdi32.dll|imm32.dll|kernel32.dll|msvcrt.dll|ntdll.dll) return 0 ;;
+    dwmapi.dll|gdi32.dll|imm32.dll|kernel32.dll|msvcrt.dll|ntdll.dll|ucrtbase.dll) return 0 ;;
     ole32.dll|oleaut32.dll|rpcrt4.dll|secur32.dll|setupapi.dll) return 0 ;;
     shcore.dll|shell32.dll|shlwapi.dll|user32.dll|uxtheme.dll|version.dll) return 0 ;;
     winmm.dll|ws2_32.dll) return 0 ;;

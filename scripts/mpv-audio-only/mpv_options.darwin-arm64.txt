@@ -1,4 +1,4 @@
--Dcocoa=enabled
+-Dcocoa=disabled
 -Dcoreaudio=enabled
 -Davfoundation=disabled
 -Dalsa=disabled
@@ -12,4 +12,4 @@
 -Dwasapi=disabled
 -Dmacos-media-player=disabled
 -Dmacos-touchbar=disabled
--Dswift-build=enabled
+-Dswift-build=disabled
