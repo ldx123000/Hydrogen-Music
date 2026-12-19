@@ -18,23 +18,30 @@ npm run ffmpeg:build
 npm run dist
 ```
 
-Windows 在 MSYS2 **MINGW64** 环境安装以下包，再运行 `bash scripts/ffmpeg/build.sh`：
+Windows 本地从源码构建可在 MSYS2 **UCRT64** 环境执行以下命令。
 
 ```sh
-pacman -S --needed make diffutils perl mingw-w64-x86_64-gcc \
-  mingw-w64-x86_64-meson mingw-w64-x86_64-ninja mingw-w64-x86_64-nasm \
-  mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zlib
+pacman -S --needed make diffutils perl mingw-w64-ucrt-x86_64-gcc \
+  mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-nasm \
+  mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-zlib
+bash scripts/ffmpeg/build.sh
 ```
 
 Windows 构建完毕后，可以在普通终端执行 `npm run dist`。
-发布工作流会在三个系统各自构建后再打包，并上传运行时。
+本地和发行工作流共用 Windows 打包配置，默认生成安装版和便携版两个 EXE。
 
 输出目录按平台和架构区分：`darwin-arm64/`、`win32-x64/`、`linux-x64/`。
-打包时只复制目标平台和架构的目录。生成文件不提交到 Git。
+打包时只复制目标平台和架构的目录。解压和编译生成的目录不提交到 Git。
 开发模式同样需要先构建一次运行时；缺失文件会明确报错。
 
 构建缓存位于 `.cache/ffmpeg/<platform>-<arch>/`。可用 `HYDROGEN_FFMPEG_WORKDIR` 和
 `HYDROGEN_FFMPEG_OUTDIR` 指定缓存和输出目录。
+
+## Windows 发行构建
+
+发行工作流检查上一次由版本标签触发的构建。若 `scripts/ffmpeg/` 的 Git 目录内容一致，且 Windows 运行时产物仍在保留期内，工作流会校验产物与可执行文件的 SHA-256，运行 `ffmpeg.exe -version` 后复用。校验失败会中止打包。
+
+Windows 运行时在 Actions 中保留 90 天。构建输入变化、产物过期或下载不可用时，工作流会从源码重新编译。macOS 和 Linux 仍在各自的构建机上编译。
 
 ## 构建内容
 

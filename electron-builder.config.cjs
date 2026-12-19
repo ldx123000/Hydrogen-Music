@@ -197,7 +197,7 @@ module.exports = {
   win: {
     icon: './src/assets/icon/icon.ico',
     extraResources: [...getMpvExtraResourcesForPlatform('win32'), ...getFfmpegExtraResourcesForPlatform('win32')],
-    target: ['nsis', 'portable', 'zip'],
+    target: ['nsis', 'portable'],
     verifyUpdateCodeSignature: false,
     artifactName: 'Hydrogen.Music.${version}.${ext}',
   },

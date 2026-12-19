@@ -31,6 +31,9 @@ concurrency:
 jobs:
   build:
     name: ${{ matrix.name }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -77,28 +80,69 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get install -y build-essential meson ninja-build nasm pkg-config zlib1g-dev
 
-      - name: Install Windows FFmpeg build tools
+      - name: Reuse Windows FFmpeg from the previous release build
+        id: windows-ffmpeg
         if: runner.os == 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build_local() {
+            echo "::notice::$1 Building Windows FFmpeg from source."
+            exit 0
+          }
+
+          # Only trust tag pushes to this release workflow, never PR artifacts.
+          api="repos/$GITHUB_REPOSITORY"
+          runs="$api/actions/workflows/build-release-packages.yml/runs"
+          previous=$(gh api "$runs?event=push&status=completed&per_page=1" \
+            --jq '.workflow_runs[] | [.id, .head_sha] | @tsv') || build_local "Release lookup failed."
+          [[ -n "$previous" ]] || build_local "No previous release build."
+          read -r run_id commit <<< "$previous"
+          tree=$(gh api "$api/contents/scripts?ref=$commit" --jq '.[] | select(.name=="ffmpeg") | .sha') \
+            || build_local "Could not compare build inputs."
+          [[ "$tree" == "$(git rev-parse HEAD:scripts/ffmpeg)" ]] || build_local "FFmpeg build inputs changed."
+
+          artifact=$(gh api "$api/actions/runs/$run_id/artifacts" \
+            --jq '.artifacts[] | select(.name=="ffmpeg-runtime-Windows" and .expired==false) | [.id,.digest] | @tsv') \
+            || build_local "Artifact lookup failed."
+          [[ -n "$artifact" ]] || build_local "No retained Windows runtime."
+          read -r id digest <<< "$artifact"
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          pushd "$RUNNER_TEMP/ffmpeg"
+          gh api "$api/actions/artifacts/$id/zip" > ffmpeg.zip || build_local "Download failed."
+          echo "${digest#sha256:}  ffmpeg.zip" | sha256sum -c -
+          7z x ffmpeg.zip -y
+          cd win32-x64
+          sha256sum -c SHA256SUMS
+          ./ffmpeg.exe -version
+          popd
+          mv "$RUNNER_TEMP/ffmpeg/win32-x64" resources/ffmpeg/
+          echo "Reused FFmpeg from release run $run_id"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install Windows FFmpeg build tools
+        if: runner.os == 'Windows' && steps.windows-ffmpeg.outputs.ready != 'true'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           install: >-
             make
             diffutils
             perl
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-meson
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-nasm
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-zlib
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-zlib
 
       - name: Build FFmpeg (macOS / Linux)
         if: runner.os != 'Windows'
         run: npm run ffmpeg:build
 
       - name: Build FFmpeg (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.windows-ffmpeg.outputs.ready != 'true'
         shell: msys2 {0}
         run: bash scripts/ffmpeg/build.sh
 
@@ -160,7 +204,7 @@ jobs:
           name: ffmpeg-runtime-${{ runner.os }}
           path: resources/ffmpeg/**
           if-no-files-found: error
-          retention-days: 14
+          retention-days: ${{ runner.os == 'Windows' && 90 || 14 }}
 
   android:
     name: Android
@@ -188,11 +232,12 @@ jobs:
 
       - name: Resolve release tag
         id: release
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         shell: bash
         run: |
-          input_tag='${{ github.event.inputs.tag }}'
-          if [ -n "$input_tag" ]; then
-            tag="$input_tag"
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
           elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             tag="${GITHUB_REF_NAME}"
           else
@@ -210,6 +255,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          INPUT_TAG: ${{ inputs.tag }}
           OVERWRITE_EXISTING: ${{ github.event.inputs.overwrite_existing || 'false' }}
         shell: bash
         run: |
@@ -246,9 +292,15 @@ jobs:
             gh release edit "$RELEASE_TAG" --notes-file _release-notes.md
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
           else
+            # Existing tags already identify the commit. Only an untagged
+            # manual run needs GitHub to create a tag at the workflow SHA.
+            target=(--verify-tag)
+            if [[ "$GITHUB_REF_TYPE" != tag && -z "$INPUT_TAG" ]]; then
+              target=(--target "$GITHUB_SHA")
+            fi
             gh release create "$RELEASE_TAG" "${assets[@]}" \
               --draft \
-              --target "$GITHUB_SHA" \
+              "${target[@]}" \
               --title "$RELEASE_TAG" \
               --notes-file _release-notes.md
           fi
