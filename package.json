@@ -1,7 +1,7 @@
 {
   "name": "hydrogenmusic",
   "private": true,
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "A modern music player built with Electron and Vue.js",
   "main": "background.js",
   "author": {
@@ -34,7 +34,6 @@
     "axios": "^1.12.2",
     "electron-store": "^11.0.2",
     "electron-updater": "^6.6.2",
-    "iconv-lite": "^0.6.3",
     "mpris-service": "^2.1.2",
     "music-metadata": "^13.2.2",
     "nanoid": "^5.1.6"

@@ -1,18 +1,16 @@
 # Hydrogen Music Android
 
-基于 [1CYcat1（CY）](https://github.com/1CYcat1) 的 Android 移植，最初从 `hydrogen-music-Android-github.rar` 迁入，并整合 [PR #64](https://github.com/ldx123000/Hydrogen-Music/pull/64)。使用 Vue 3 + Capacitor 8，手机内嵌 Node.js 和网易云 API，无需连接电脑提供服务。保留原包名 `com.hydrogen.music`。应用版本与桌面端统一，当前为 `0.6.4`，Android 升级序号 `versionCode = 5`。
+基于 [1CYcat1（CY）](https://github.com/1CYcat1) 的 Android 移植，最初从 `hydrogen-music-Android-github.rar` 迁入，并整合 [PR #64](https://github.com/ldx123000/Hydrogen-Music/pull/64)。使用 Vue 3 + Capacitor 8，手机内嵌 Node.js 和网易云 API，无需连接电脑提供服务。保留原包名 `com.hydrogen.music`。应用版本与桌面端统一，当前为 `0.6.5`，Android 升级序号 `versionCode = 6`。
 
 ## 目录与维护边界
 
-- `src/`：Android 界面、移动样式、播放器和浏览器/原生桥接。
-- `android/`：原生工程；`app/src/main/java/com/hydrogen/music/` 提供返回键、媒体通知、前台播放服务、SAF 本地音乐和下载插件。
-- `mobile-runtime/`：内嵌 API 入口、跨域转发服务和独立锁定的服务端依赖。
-- `scripts/`：跨平台构建、Node 移动运行时所需的正则补丁。
-- `../../src/assets/`：通过 Vite 的 `@shared-assets` 别名共用字体、图片和图标；Gradle 从本体 PNG 生成启动器及启动画面资源。
-- `../../src/shared/` 和纯工具模块：直接复用设置默认值与校验、歌曲链接解析、一起听协议及主题逻辑。
-- `../../scripts/patch-ncm-api.cjs`：与桌面端共用 API 补丁，可指定依赖目录。
+- `src/` 保留手机布局、触摸操作、路由和原生桥接。Vite 的 `@` 指向当前平台的源码目录，用于选择对应的页面组件和音频运行时。
+- `../../src/` 通过 `@shared` 复用 API、Pinia 状态、播放队列、预加载、曲库、评论、歌词、下载管理和公共组件。Android 构建从本目录安装 Vue、Pinia 等依赖，确保共用同一个实例。
+- `android/app/src/main/java/com/hydrogen/music/` 处理返回键、媒体通知、后台播放、SAF 授权、MediaStore、下载和标签写入。Gradle 用根目录的 PNG 生成图标和启动画面。
+- `mobile-runtime/` 提供内嵌 API、跨域转发服务和独立锁定的服务端依赖。开发预览与 APK 均通过 `scripts/build-android.cjs` 打包入口，复用桌面端的云盘上传与音频标签处理。
+- `../../scripts/patch-ncm-api.cjs` 和 `scripts/patch-path-to-regexp.cjs` 分别应用公共 API 补丁和移动运行时兼容补丁。
 
-桌面应用仍使用仓库根目录的 `src/`、`package.json` 和原有打包流程。Android 保留手机布局、触屏操作与原生能力适配；歌曲链接、一起听和播放器修复已同步。修改有平台依赖的业务代码时仍需分别验证两端。
+修改共用模块时请分别验证两端。手机端使用 HTML5 流式预缓冲，队列快照存入 IndexedDB，暂停和退后台时单独保存进度。旧版保存在 localStorage 的队列会在下一次成功保存快照后迁移。
 
 ## 环境
 
@@ -83,16 +81,16 @@ adb -s <serial> forward --remove tcp:9222
 
 | 贡献 | 当前实现 |
 | --- | --- |
-| 通知栏进度、数值转换与停止前台服务 | `android/app/src/main/java/com/hydrogen/music/MediaNotificationPlugin.java`、`MediaPlaybackService.java`、`src/utils/mediaSession.js` |
+| 通知栏进度、数值转换与停止前台服务 | `android/app/src/main/java/com/hydrogen/music/MediaNotificationPlugin.java`、`MediaPlaybackService.java`、`src/utils/nativeMediaSession.js` |
 | 手机导航、每日推荐二级页面、触摸进度条、歌词字号档位 | `src/components/`、`src/views/`、`src/router/router.js` 和 `src/assets/css/mobile.css` |
-| API 启动等待、临时网络故障保留登录态、缺少封面时不发无效图片请求 | `src/utils/request.js`、`accountSession.js` 及封面组件；登录保护和封面空值处理也同步到桌面端 |
+| API 启动等待、临时网络故障保留登录态、缺少封面时不发无效图片请求 | `src/utils/webBridge.js`、`../../src/utils/request.js`、`../../src/utils/accountSession.js` 及封面组件 |
 | 真机 WebView 测量 | `scripts/device-cdp.cjs`，通过根目录 `android:inspect` 调用 |
 
 上述原生能力和手机布局大部分已随压缩包迁入；合并保留贡献历史，并沿用现有的版本、图标、登录和轮播修复。仓库只维护本目录这一套安卓工程。历史截图、重复测试数据和仅用于原作者本机的构建脚本可从 PR 历史查看，当前构建与调试以本文为准。
 
 ## 签名与发行
 
-产品版本只在仓库根目录 `package.json` 的 `version` 中维护；两端设置页、Android Gradle 的 `versionName`、产物名和 Android CI 标签校验均从这里读取。本目录不再保留独立的 `version` 字段。Android 的 `androidVersionCode` 仍在本目录 `package.json` 中维护，每次发行必须递增；当前 `0.6.4` 使用 `5`，支持覆盖升级（签名需相同）。
+产品版本只在仓库根目录 `package.json` 的 `version` 中维护；两端设置页、Android Gradle 的 `versionName`、产物名和 Android CI 标签校验均从这里读取。本目录不再保留独立的 `version` 字段。Android 的 `androidVersionCode` 仍在本目录 `package.json` 中维护，每次发行必须递增；当前 `0.6.5` 使用 `6`，支持覆盖升级（签名需相同）。
 
 在构建进程的环境变量中设置：
 
@@ -111,7 +109,7 @@ npm run android:release  # 签名 APK，直接安装分发
 
 GitHub Actions 的 **Build release packages** 工作流统一构建桌面端和 Android：
 
-- 推送 `v0.6.4` 这类与仓库根目录版本一致的 tag，构建各平台安装包，并汇总到同一个**草稿** Release。
+- 推送 `v0.6.5` 这类与仓库根目录版本一致的 tag，构建各平台安装包，并汇总到同一个**草稿** Release。
 - Android 提供签名 APK，Release 说明按平台列出文件用途。
 - 手动运行统一发行工作流时，可以指定已有 tag；各平台均从该 tag 构建。
 - 正式构建需仓库 Secrets：`ANDROID_KEYSTORE_BASE64`（keystore 的 Base64）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。

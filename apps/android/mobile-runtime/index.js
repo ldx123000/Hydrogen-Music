@@ -66,6 +66,7 @@ if (TMP_DIR) {
 }
 
 const { createApiBridge } = require('./api-bridge.cjs')
+const getNcmApiModuleDefs = require('../../../src/shared/ncmApiModules.cjs')
 
 const NCM_PORT = Number(process.env.HM_NCM_PORT || 36530)
 const BRIDGE_PORT = Number(process.env.HM_BRIDGE_PORT || 36531)
@@ -122,7 +123,8 @@ async function startNcmApi() {
     if (!enhancedApi || typeof enhancedApi.serveNcmApi !== 'function') {
       throw new Error('serveNcmApi 不可用')
     }
-    await enhancedApi.serveNcmApi({ checkVersion: false, port: NCM_PORT, host: '127.0.0.1' })
+    const moduleDefs = await getNcmApiModuleDefs(enhancedApi)
+    await enhancedApi.serveNcmApi({ checkVersion: false, port: NCM_PORT, host: '127.0.0.1', moduleDefs })
     console.log(`[node] 网易云 API 已就绪: http://127.0.0.1:${NCM_PORT}`)
     return true
   } catch (error) {

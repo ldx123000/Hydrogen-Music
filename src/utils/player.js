@@ -1,5 +1,5 @@
 import pinia from '../store/pinia'
-import { Howl, Howler } from 'howler'
+import { Howl, Howler, canFade } from '@/utils/player/audioRuntime.mjs'
 import { songTime as formatSongTime, songTime2 as formatSongProgressTime } from './time'
 import { noticeOpen } from './dialog'
 import { useUserStore } from '../store/userStore'
@@ -81,9 +81,6 @@ export {
     syncLikelistAfterLikeAction,
     likeSong,
 } from './player/likeActions'
-
-// Electron 允许直接播放。Howler 的移动端解锁会在首次点击或按键时重新加载暂停的音频，清空已恢复的进度。
-if (typeof windowApi !== 'undefined') Howler.autoUnlock = false
 
 const otherStore = useOtherStore(pinia)
 const userStore = useUserStore(pinia)
@@ -571,6 +568,7 @@ export const { prefetchIntelligenceMode } = intelligenceController
 
 const gaplessController = createGaplessController({
     getCurrentSong,
+    createPlaybackHowl,
     getCurrentHowl,
     isCurrentHowl,
     isPersonalFMContext,
@@ -1256,7 +1254,7 @@ function handlePlaybackStarted(playback) {
     resetStreamRecoveryAttempts()
     const fadeInMs = fadeInDurationByHowl.has(playback) ? fadeInDurationByHowl.get(playback) : 200
     fadeInDurationByHowl.delete(playback)
-    if (playback?.__hmHifiOutputPlayer || fadeInMs <= 0 || volume.value === 0) {
+    if (playback?.__hmHifiOutputPlayer || !canFade() || fadeInMs <= 0 || volume.value === 0) {
         playback.volume(volume.value)
     } else {
         playback.fade(0, volume.value, fadeInMs)
@@ -1579,7 +1577,7 @@ export function startMusic() {
     const resumedFromPauseFade = cancelPendingPauseFade()
     if (resumedFromPauseFade) {
         const fromVolume = typeof currentHowl.volume === 'function' ? currentHowl.volume() : 0
-        if (typeof currentHowl.fade === 'function' && volume.value > 0 && !currentHowl.__hmHifiOutputPlayer) {
+        if (canFade() && typeof currentHowl.fade === 'function' && volume.value > 0 && !currentHowl.__hmHifiOutputPlayer) {
             currentHowl.fade(Number.isFinite(fromVolume) ? fromVolume : 0, volume.value, 150)
         } else {
             currentHowl.volume?.(volume.value)
@@ -1606,17 +1604,21 @@ export function startMusic() {
     }
 }
 
-export function pauseMusic() {
+export function pauseMusic({ immediate = false } = {}) {
+    // 耳机断连时同时取消切歌取址、断流重试和已排队的 play()，不能等待淡出。
+    if (immediate && pendingPlaybackAutoplay) clearPendingPlayback(beginPendingPlayback(null))
     pendingPlaybackAutoplay = false
     gaplessController.stopPreviousPlayback()
     stopProgressSampling()
     const currentHowl = getCurrentHowl()
+    const loadingAutoplay = currentHowl?.state?.() === 'loading' && fadeInDurationByHowl.has(currentHowl)
     if (currentHowl) fadeInDurationByHowl.delete(currentHowl)
     if (playing.value && currentHowl) progress.value = getSafeCurrentSeek()
-    persistPlaybackProgressNow(true)
-    if (playing.value && currentHowl && (currentHowl.__hmHifiOutputPlayer || volume.value === 0)) {
+    if (immediate && (loadingAutoplay || currentHowl?.hasPendingPlay?.())) {
+        clearActivePlaybackForSongSwitch()
+    } else if (currentHowl && (immediate || (playing.value && (!canFade() || currentHowl.__hmHifiOutputPlayer || volume.value === 0)))) {
         cancelPendingPauseFade()
-        currentHowl.pause?.()
+        if (playing.value || currentHowl.playing?.() || currentHowl.__hmWebAudioPlayer) currentHowl.pause?.()
         playing.value = false
         syncExternalPlaybackState()
     } else if (playing.value && currentHowl && typeof currentHowl.fade === 'function' && typeof currentHowl.once === 'function') {
@@ -1636,6 +1638,7 @@ export function pauseMusic() {
         playing.value = false
         syncExternalPlaybackState()
     }
+    persistPlaybackProgressNow(true)
     if (musicVideoDOM.value) {
         pauseMusicVideoDOM()
     }
@@ -1999,6 +2002,7 @@ function isProgressSliderEvent(event) {
 export function initPlayerExternalBridge() {
     if (playerExternalBridgeInitialized) return
     playerExternalBridgeInitialized = true
+    globalThis.windowApi?.onAppBackground?.(() => persistPlaybackProgressNow(true))
 
     initExternalBridge({
         onMouseDown(event) {

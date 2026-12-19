@@ -10,7 +10,8 @@ export async function loadStoredPlaylist() {
 
 export function saveStoredPlaylist(playlist) {
     try {
-        windowApi.saveLastPlaylist(JSON.stringify(playlist))
+        const saved = windowApi.saveLastPlaylist(JSON.stringify(playlist))
+        saved?.catch?.(error => console.warn('保存播放队列失败:', error))
         return true
     } catch (error) {
         console.warn('保存播放队列失败:', error)
@@ -20,7 +21,8 @@ export function saveStoredPlaylist(playlist) {
 
 export function saveStoredPlaybackProgress(progressState) {
     try {
-        windowApi.saveLastPlaybackProgress(progressState)
+        const saved = windowApi.saveLastPlaybackProgress(progressState)
+        saved?.catch?.(error => console.warn('保存播放进度失败:', error))
     } catch (error) {
         // 存储空间耗尽时仍需完成暂停，尤其是 Android 耳机断连。
         console.warn('保存播放进度失败:', error)

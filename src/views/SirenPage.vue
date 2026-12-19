@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { playAll } from '../utils/player/lazy'
 import { useSirenStore } from '../store/sirenStore'
-import LibrarySongList from '../components/LibrarySongList.vue'
+import LibrarySongList from '@/components/LibrarySongList.vue'
 
 const route = useRoute()
 const router = useRouter()

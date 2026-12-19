@@ -53,7 +53,9 @@ final class MusicDocuments {
     // SAF tree grants can differ for one document. MediaStore Downloads and Audio expose the same row.
     static String assetKey(Context context, Uri audio) {
         String identity;
-        if (MediaStore.AUTHORITY.equals(audio.getAuthority())) {
+        if (!MediaStore.AUTHORITY.equals(audio.getAuthority())) {
+            identity = audio.getAuthority() + ":" + DocumentsContract.getDocumentId(audio);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             String volume = MediaStore.getVolumeName(audio);
             if (MediaStore.VOLUME_EXTERNAL.equals(volume)) {
                 try (Cursor row = context.getContentResolver().query(audio,
@@ -63,7 +65,7 @@ final class MusicDocuments {
             }
             identity = "media:" + volume + ":" + ContentUris.parseId(audio);
         } else {
-            identity = audio.getAuthority() + ":" + DocumentsContract.getDocumentId(audio);
+            identity = audio.toString();
         }
         return UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
     }

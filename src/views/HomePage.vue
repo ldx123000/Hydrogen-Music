@@ -1,8 +1,8 @@
 <script setup>
   import { ref } from 'vue'
-  import Banner from '../components/Banner.vue'
+  import Banner from '@/components/Banner.vue'
   import BreakingNewsDetailModal from '../components/BreakingNewsDetailModal.vue'
-  import Recommendation from '../components/Recommendation.vue';
+  import Recommendation from '@/components/Recommendation.vue';
   import NewestSong from '../components/NewestSong.vue';
   import RecList from '../components/RecList.vue';
   import { useUserStore } from '../store/userStore';

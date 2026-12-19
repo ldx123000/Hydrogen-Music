@@ -1,24 +1,38 @@
-/**
- * Web 桥接层（移动端 / 浏览器运行支持）
- *
- * 渲染层原本完全依赖 preload 注入的四个全局对象：
- *   windowApi / electronAPI / playerApi / process
- * 在手机浏览器里这些都不存在，任何一处裸调用都会让整个应用白屏。
- *
- * 本模块在非 Electron 环境下注入一套安全的降级实现：
- *   - 数据类能力（设置读写、上次播放）用 localStorage 落地，功能可用
- *   - 订阅类能力返回可调用的取消函数，避免 `?.()` 报错
- *   - 桌面专属能力（本地文件、桌面歌词、HiFi 输出、自动更新）返回安全空值
- *   - 不注入 requestNcmApi，让 axios 自动回退到真实 HTTP 请求（同源 /api）
- *
- * 该模块通过副作用导入生效，必须早于任何组件求值。
- */
+// 必须在创建 store 和加载组件前注入。手机能力交给 Capacitor，预览模式使用浏览器 API。
+import { Capacitor } from '@capacitor/core'
+import { getLastPlaylist, saveLastPlaylist, saveLastPlaybackProgress } from './playlistStorage'
 import { resolveLegacyMusicFolders, scanFolderUris } from './androidMusicFolders.mjs'
-import { getDefaultSettings, normalizeSettings } from '../shared/settingsSchema'
+import { getDefaultSettings, normalizeSettings } from '@shared/shared/settingsSchema.js'
+import { copyToClipboard } from '@shared/utils/clipboard'
+import { timeTagSingle } from '@shared/shared/lrc.mjs'
+import { buildDownloadLyrics } from '@shared/shared/downloadLyrics.mjs'
+
+const nativeApp = typeof window !== 'undefined'
+    && (window.__HM_APP__ === true || window.Capacitor?.isNativePlatform?.() === true)
+// 内嵌服务仅监听 IPv4。预览时使用 Vite 的同源代理。
+const ncmApiBase = nativeApp ? 'http://127.0.0.1:36531' : globalThis.window?.__HM_API_BASE__?.replace(/\/+$/, '') || '/api'
+
+async function whenNcmApiReady() {
+    if (!nativeApp) return { ready: true }
+    // 内嵌 Node 先启动 API 再启动转发，首批请求共享一次探测。
+    const deadline = Date.now() + 20000
+    while (Date.now() < deadline) {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 1500)
+        try {
+            const response = await fetch(ncmApiBase + '/__hm_ready', { signal: controller.signal, cache: 'no-store' })
+            if (response.status >= 200 && response.status < 500) return { ready: true }
+        } catch {
+            // 冷启动期间端口尚未监听。
+        } finally {
+            clearTimeout(timer)
+        }
+        await new Promise(resolve => setTimeout(resolve, 300))
+    }
+    return { ready: false, error: '内置音乐服务启动超时，请稍后重试' }
+}
 
 const SETTINGS_KEY = 'hm:web:settings'
-const LAST_PLAYLIST_KEY = 'hm:web:last-playlist'
-const LAST_PROGRESS_KEY = 'hm:web:last-progress'
 
 export const isDesktopApp = typeof window !== 'undefined'
     && !!window.windowApi
@@ -92,25 +106,8 @@ function nativeLocalMusic() {
 const activeScans = new Map()
 const localMusicSubscribers = { files: new Set(), count: new Set() }
 
-/**
- * 组装前端 locaMusic.js 认识的本地产物载荷。
- *
- * 键名必须与桌面端 electron/localmusic.js 的 buildLocalPayload 一致：
- *   locaMusic.js 的 getPayloadMetadata 读的是 locaFilesMetadata / localFilesMetadata，
- *   所以只给一个 `metadata` 字段前端是拿不到数据的（踩过：插件能扫到 5 首，
- *   但"本地管理"界面空白）。
- */
 function buildLocalMusicPayload(type, metadata, count, error) {
-    const payload = {
-        type,
-        count,
-        dirTree: metadata,
-        locaFilesMetadata: metadata,
-        localFilesMetadata: metadata,
-        derived: null,
-    }
-    if (error) payload.error = error
-    return payload
+    return { type, count, dirTree: metadata, localFilesMetadata: metadata, error }
 }
 
 function subscribeLocalMusic(kind, callback) {
@@ -133,24 +130,6 @@ function emitLocalMusicFiles(payload) {
     })
 }
 
-/** 读取当前已授权的目录信息（设置页显示"本地目录"用）。 */
-export function getNativeLocalMusicFolder() {
-    const plugins = typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins
-    const plugin = plugins && plugins.LocalMusic
-    if (!plugin || typeof plugin.getFolder !== 'function') return Promise.resolve(null)
-    return plugin.getFolder()
-        .then(result => (result && result.uri ? result : null))
-        .catch(() => null)
-}
-
-/** 清除已授权的目录。 */
-export function clearNativeLocalMusicFolder() {
-    const plugins = typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins
-    const plugin = plugins && plugins.LocalMusic
-    if (!plugin || typeof plugin.clearFolder !== 'function') return Promise.resolve(false)
-    return plugin.clearFolder().then(() => true).catch(() => false)
-}
-
 /* ==================================================================
    本地音频的播放地址
    ------------------------------------------------------------------
@@ -171,21 +150,12 @@ export function clearNativeLocalMusicFolder() {
      · 原生读成 base64 再转 blob —— 无损文件太大，48MB 的 flac 直接 OOM
    ================================================================== */
 export function resolveLocalAudioUrl(path) {
-    const value = path == null ? '' : String(path)
-    if (!value) return Promise.resolve('')
-
-    if (value.startsWith('content://')) {
-        // content://<authority>/<path...>  →  /_capacitor_content_/<authority>/<path...>
-        const rest = value.substring('content://'.length)
-        return Promise.resolve('https://localhost/_capacitor_content_/' + rest)
+    if (!path) return ''
+    if (path.startsWith('content://')) {
+        return 'https://localhost/_capacitor_content_/' + path.slice('content://'.length)
     }
-    if (value.startsWith('file://') || value.startsWith('http://') || value.startsWith('https://') || value.startsWith('blob:')) {
-        return Promise.resolve(value)
-    }
-    return Promise.resolve('file://' + value)
+    return /^(file:|https?:|blob:)/.test(path) ? path : 'file://' + path
 }
-
-
 
 /**
  * 浏览器/手机端的第三方资源请求实现，对应 preload 的 windowApi.requestTrustedResource。
@@ -313,12 +283,19 @@ function readJSON(key) {
     }
 }
 
-function writeJSON(key, value) {
-    try {
-        window.localStorage.setItem(key, JSON.stringify(value))
-        return true
-    } catch (_) {
-        return false
+function onWindowVisibilityChange(callback) {
+    const update = () => callback(!document.hidden)
+    document.addEventListener('visibilitychange', update)
+    update()
+    return () => document.removeEventListener('visibilitychange', update)
+}
+
+function onAppBackground(save) {
+    const off = onWindowVisibilityChange(visible => { if (!visible) save() })
+    window.addEventListener('pagehide', save)
+    return () => {
+        off()
+        window.removeEventListener('pagehide', save)
     }
 }
 
@@ -338,7 +315,13 @@ async function readAndroidSettings() {
     const plugin = nativeLocalMusic()
     const needsGrant = value => value && !value.startsWith('content://')
     if (!plugin || !(needsGrant(local.downloadFolder) || local.localFolder.some(needsGrant))) return settings
-    const { folders } = await plugin.getGrantedFolders()
+    let folders
+    try {
+        ({ folders } = await plugin.getGrantedFolders())
+    } catch (error) {
+        console.warn('无法读取已授权的音乐目录', error)
+        return settings
+    }
     // A picker or settings save may have completed during the native query.
     const current = readWebSettings()
     const migrated = resolveLegacyMusicFolders(current.local, folders)
@@ -351,38 +334,39 @@ async function readAndroidSettings() {
 }
 
 function writeWebSettings(payload) {
-    let parsed = payload
-    if (typeof payload === 'string') {
-        try {
-            parsed = JSON.parse(payload)
-        } catch (_) {
-            return false
-        }
-    }
-    if (!parsed || typeof parsed !== 'object') return false
-    return writeJSON(SETTINGS_KEY, parsed)
+    const settings = normalizeSettings(typeof payload === 'string' ? JSON.parse(payload) : payload)
+    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
+    return settings
 }
 
-function copyTextToClipboard(text) {
-    const value = String(text ?? '')
-    if (!value) return
+async function getLocalMusicImage(uri) {
+    const plugin = nativeLocalMusic()
+    if (!plugin || !uri) return ''
+    return (await plugin.getMusicImage({ uri })).dataUrl || ''
+}
+
+async function getLocalLyric(plugin, uri) {
+    const { lyric } = await plugin.getMusicLyric({ uri }).catch(() => ({}))
+    const sidecar = lyric?.trim() || ''
+    if (timeTagSingle.test(sidecar)) return sidecar
     try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-            void navigator.clipboard.writeText(value).catch(() => { })
-            return
-        }
-    } catch (_) { }
-    try {
-        const textarea = document.createElement('textarea')
-        textarea.value = value
-        textarea.setAttribute('readonly', '')
-        textarea.style.position = 'fixed'
-        textarea.style.opacity = '0'
-        document.body.appendChild(textarea)
-        textarea.select()
-        document.execCommand('copy')
-        document.body.removeChild(textarea)
-    } catch (_) { }
+        const { readEmbeddedLyric } = await import('./localLyrics')
+        const embedded = await readEmbeddedLyric(plugin, uri)
+        return timeTagSingle.test(embedded) ? embedded : sidecar || embedded
+    } catch (error) {
+        console.warn('读取内嵌歌词失败', error)
+        return sidecar
+    }
+}
+
+async function getLocalSongAssets(uri) {
+    const plugin = nativeLocalMusic()
+    if (!uri || !plugin) return null
+    const [localCover, text] = await Promise.all([
+        getLocalMusicImage(uri).catch(() => ''),
+        getLocalLyric(plugin, uri),
+    ])
+    return { localCover, lyric: text ? { lrc: { lyric: text } } : null }
 }
 
 function createWindowApiStub() {
@@ -393,6 +377,7 @@ function createWindowApiStub() {
         windowClose: noop,
         getWindowMaximizedState: () => resolved(false),
         onWindowMaximizedChange: unsubscribeStub,
+        onWindowVisibilityChange,
 
         // ---- 外链与剪贴板 ----
         toRegister: url => {
@@ -400,7 +385,7 @@ function createWindowApiStub() {
                 if (url) window.open(url, '_blank', 'noopener,noreferrer')
             } catch (_) { }
         },
-        copyTxt: copyTextToClipboard,
+        copyTxt: copyToClipboard,
         openLocalFolder: noop,
 
         // ---- 退出流程 ----
@@ -411,34 +396,37 @@ function createWindowApiStub() {
         // Android 走原生 MusicDownload 插件（真实下载器 + 写到用户授权目录 + ID3 标签）。
         // 事件契约与桌面端 preload 一致：downloadNext / downloadProgress / downloadError，
         // 由下载队列 downloadManager.js 消费。
-        startDownload: () => {
-            // 安卓没有主进程来推下载队列，改为通知 downloadManager 立即开工
-            // （它监听 hm:download-start；桌面端这条路不会被用到）
-            try {
-                window.dispatchEvent(new CustomEvent('hm:download-start'))
-            } catch (_) { }
-        },
-        download: async fileObj => {
+        getStorageSupport: async () => {
             const plugin = nativeMusicDownload()
-            if (!plugin) return
+            if (!plugin) return { publicDownloads: false }
             try {
-                const { local } = await readAndroidSettings()
+                return await plugin.getStorageSupport()
+            } catch (error) {
+                console.warn('无法读取系统下载目录状态', error)
+                return { publicDownloads: false }
+            }
+        },
+        download: async file => {
+            const plugin = nativeMusicDownload()
+            try {
+                if (!plugin) throw new Error('原生下载服务不可用')
+                // 目录在派发前同步读取，避免暂停或取消先于 download 抵达原生端。
+                const { local } = readWebSettings()
+                const { lyrics, ...track } = file
+                const lyricText = lyrics && (lyrics.lrc || lyrics.tlyric || lyrics.romalrc)
+                    ? buildDownloadLyrics({ ...track, fileName: track.name, lyrics }) : null
                 await plugin.download({
+                    ...track,
+                    lyrics: lyricText ? { lrc: lyricText.sidecar, embedded: lyricText.embedded } : null,
+                    id: String(file.id ?? ''),
                     folder: local.downloadFolder,
-                    url: fileObj && fileObj.url,
-                    name: fileObj && fileObj.name,
-                    type: fileObj && fileObj.type,
-                    id: String((fileObj && fileObj.id) || ''),
-                    source: fileObj && fileObj.source,
-                    lyrics: (fileObj && fileObj.lyrics) || null,
-                    coverUrl: fileObj && fileObj.coverUrl,
-                    artists: (fileObj && fileObj.artists) || [],
-                    album: fileObj && fileObj.album,
+                    createSongFolder: local.downloadCreateSongFolder === true,
                     saveLyricFile: local.downloadSaveLyricFile === true,
                 })
             } catch (error) {
                 console.warn('[download]', error)
                 emitDownload('error', 'downloadFailed')
+                emitDownload('next')
             }
         },
         downloadNext: callback => subscribeDownload('next', callback),
@@ -487,53 +475,14 @@ function createWindowApiStub() {
             if (!plugin) return resolved(null)
             return plugin.pickFolder().then(result => (result && result.uri) || null).catch(() => null)
         },
-        // 本地封面：原生读内嵌图片转 data URL（content:// 在 WebView 里读不了）
-        getLocalMusicImage: path => {
-            const value = path == null ? '' : String(path)
-            const plugins = typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins
-            const plugin = plugins && plugins.LocalMusic
-            if (!value || !plugin || typeof plugin.getMusicImage !== 'function') return resolved('')
-            return plugin.getMusicImage({ uri: value })
-                .then(result => (result && result.dataUrl) || '')
-                .catch(() => '')
-        },
-        // 本地歌词：优先内嵌，其次同目录同名 .lrc。
-        // 返回结构与桌面端 loadLocalLyricPayload 一致：{ lrc: { lyric: '...' } }，
-        // 播放器按这个形状解析，给别的形状会解析不出来。
-        getLocalMusicLyric: path => {
-            const value = path == null ? '' : String(path)
-            const plugins = typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins
-            const plugin = plugins && plugins.LocalMusic
-            if (!value || !plugin || typeof plugin.getMusicLyric !== 'function') return resolved(null)
-            return plugin.getMusicLyric({ uri: value })
-                .then(result => {
-                    const text = result && result.lyric
-                    if (!text) return null
-                    return { lrc: { lyric: text } }
-                })
-                .catch(() => null)
-        },
-        readLocalAudioBuffer: () => resolved(null),
+        getLocalMusicImage,
+        getLocalSongAssets,
         clearLocalMusicData: type => activeScans.delete(type),
-        persistLocalMusicDerived: noop,
-        getPathForFile: file => (file && typeof file.name === 'string' ? file.name : ''),
-        // 本地歌曲的播放地址。
-        // 桌面端这里把文件路径转成 file://；安卓上媒体是 content://，
-        // WebView 里的 <audio>/Howler 读不了，必须交给原生代理
-        // （MainActivity 装了 LocalAudioProxy，会把 /__hm_audio 转成真实文件流，
-        //  并支持 Range，所以能边下边播、也能拖动进度）。
-        toFileUrl: path => {
-            const value = path == null ? '' : String(path)
-            if (!value) return ''
-            if (value.startsWith('content://')) {
-                return 'https://localhost/__hm_audio/?u=' + encodeURIComponent(value)
-            }
-            if (value.startsWith('file://') || value.startsWith('http://') || value.startsWith('https://')) {
-                return value
-            }
-            return 'file://' + value
+        toFileUrl: resolveLocalAudioUrl,
+        getAudioCoverFromFile: async file => {
+            const { readUploadCover } = await import('./localLyrics')
+            return readUploadCover(file)
         },
-        getAudioCoverFromBuffer: () => resolved(''),
 
         // ---- 系统级控制（托盘 / 快捷键 / 媒体键）----
         playOrPauseMusic: unsubscribeStub,
@@ -558,15 +507,17 @@ function createWindowApiStub() {
 
         // ---- 设置：用 localStorage 持久化，保证设置页可用 ----
         getSettings: readAndroidSettings,
-        setSettings: payload => writeWebSettings(payload),
+        setSettings: async payload => writeWebSettings(payload),
         getSystemFonts: () => resolved([]),
-        openDirectory: () => resolved(null),
         openFile: () => resolved(null),
 
-        // ---- 播放记录恢复：让手机端也能接着上次听 ----
-        getLastPlaylist: () => readJSON(LAST_PLAYLIST_KEY),
-        saveLastPlaylist: playlist => writeJSON(LAST_PLAYLIST_KEY, playlist),
-        saveLastPlaybackProgress: progressState => writeJSON(LAST_PROGRESS_KEY, progressState),
+        // 原生媒体会话已接管通知栏和耳机按键时，不再注册 Web Media Session。
+        nativeMediaSession: Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('MediaNotification'),
+        defaultVolume: 0.7,
+        getLastPlaylist,
+        saveLastPlaylist,
+        saveLastPlaybackProgress,
+        onAppBackground,
 
         // ---- 音乐视频 / 第三方资源 ----
         // requestTrustedResource 在 Electron 里走主进程 IPC（绕开跨域/UA 限制）。
@@ -580,7 +531,6 @@ function createWindowApiStub() {
         clearUnusedVideo: () => resolved(false),
         deleteMusicVideo: () => resolved(false),
         getRemoteAudioMetadata: () => resolved(null),
-        requestAudioArrayBuffer: () => resolved(null),
         submitNcmClientLog: () => resolved(null),
 
         // ---- HiFi 输出：桌面独占能力 ----
@@ -607,8 +557,8 @@ function createWindowApiStub() {
         installUpdate: noop,
         cancelUpdate: noop,
 
-        // ---- NCM API 就绪：由同源服务直接提供，无需等待 ----
-        whenNcmApiReady: () => resolved({ ready: true, skipped: true }),
+        ncmApiBase,
+        whenNcmApiReady,
         clearNcmApiCookies: () => {
             try {
                 document.cookie = 'MUSIC_U=; Max-Age=0; path=/'

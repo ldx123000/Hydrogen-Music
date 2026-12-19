@@ -187,6 +187,7 @@ export function localMusicHandle(list, isToNext) {
         url: dirPath,
         name: common.title,
         localName: common.localTitle,
+        dt: Math.round((format.duration || 0) * 1000),
         type: 'local',
         sampleRate: format.sampleRate / 1000,
         bitsPerSample: format.bitsPerSample,

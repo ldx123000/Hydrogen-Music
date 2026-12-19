@@ -1,7 +1,7 @@
 <script setup>
   import { markRaw, onMounted, onBeforeUnmount } from 'vue'
   import Plyr from 'plyr'
-  import plyrIcons from '../../node_modules/plyr/dist/plyr.svg?raw'
+  import plyrIcons from '@plyr/plyr.svg?raw'
   import blankVideo from '../assets/blank.webm'
   import '../assets/css/plyr.css'
   import { useOtherStore } from '../store/otherStore';

@@ -41,7 +41,8 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      '@': resolve(__dirname, './src')
+      '@': resolve(__dirname, './src'),
+      '@plyr': resolve(__dirname, 'node_modules/plyr/dist')
     }
   },
   optimizeDeps: {

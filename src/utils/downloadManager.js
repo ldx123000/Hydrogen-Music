@@ -75,6 +75,7 @@ export function initDownloadManager() {
     let refreshTimer
     let needsRefresh = false
     let failed = 0
+    let missingLyrics = 0
 
     function finish(task) {
         active = null
@@ -86,23 +87,27 @@ export function initDownloadManager() {
             noticeOpen(task.error === 'noSavePath' ? '请先在设置中设置下载目录' : '无法写入下载目录，请检查设置后点击“开始”重试', 4)
             return
         }
-        if (task.error) failed++
+        if (task.error === 'lyricSaveFailed') {
+            missingLyrics++
+            needsRefresh = true
+        } else if (task.error) failed++
         else needsRefresh = true
         store.downloadList.shift()
         if (store.downloadList.length) {
-            if (task.error) noticeOpen('该歌曲下载失败', 2)
+            if (task.error) noticeOpen(task.error === 'lyricSaveFailed' ? '歌曲已下载，独立歌词保存失败' : '该歌曲下载失败', 2)
             return
         }
 
         store.isDownloading = false
-        noticeOpen(failed ? '下载结束，' + failed + ' 首失败' : '全部下载完毕', 2)
+        const result = failed ? '下载结束，' + failed + ' 首失败' : '全部下载完毕'
+        noticeOpen(missingLyrics ? result + '，' + missingLyrics + ' 首独立歌词保存失败' : result, 2)
     }
 
     function scheduleRefresh() {
         if (!needsRefresh || refreshTimer) return
         refreshTimer = setTimeout(() => {
             refreshTimer = null
-            if (!store.downloadedFolderSettings) return
+            if (!store.canDownload) return
             noticeOpen('正在刷新下载目录...', 2)
             refreshTimer = setTimeout(() => {
                 refreshTimer = null
@@ -117,6 +122,7 @@ export function initDownloadManager() {
         if (!item) {
             store.isDownloading = false
             failed = 0
+            missingLyrics = 0
         }
         // 暂停也应显示本批已完成的文件，短暂停顿后继续下载则合并到下一次刷新。
         if (!store.isDownloading) {

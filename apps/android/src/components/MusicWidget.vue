@@ -1,28 +1,28 @@
 <script setup>
   import { computed, defineAsyncComponent, ref, watch} from 'vue'
   import { useRouter } from 'vue-router'
-  import { songTime2 } from '../utils/time';
+  import { songTime2 } from '@shared/utils/time';
   import VueSlider from 'vue-slider-component'
-  import '../assets/css/slider.css'
-  import OverflowMarquee from './base/OverflowMarquee.vue'
+  import '@shared/assets/css/slider.css'
+  import OverflowMarquee from '@shared/components/base/OverflowMarquee.vue'
 
-  import { startMusic, pauseMusic, playLast, playNext, changeProgress, changePlayMode, likeSong, changeProgressByDragStart, changeProgressByDragEnd } from '../utils/player/lazy'
-  import { getDjDetail, subDj } from '../api/dj'
-  import { useUserStore } from '../store/userStore'
-  import { usePlayerStore } from '../store/playerStore'
-  import { useOtherStore } from '../store/otherStore'
+  import { startMusic, pauseMusic, playLast, playNext, changeProgress, changePlayMode, likeSong, changeProgressByDragStart, changeProgressByDragEnd } from '@shared/utils/player/lazy'
+  import { useDjStore } from '@shared/store/djStore'
+  import { useUserStore } from '@shared/store/userStore'
+  import { usePlayerStore } from '@shared/store/playerStore'
+  import { useOtherStore } from '@shared/store/otherStore'
   import { storeToRefs } from 'pinia'
-  import { getSongDisplayName } from '../utils/songName'
-  import { getIndexedSong } from '../utils/songList'
-  import { getSongCoverUrl, withCoverParam } from '../utils/coverBackdrop'
-  import { useStableImageSource } from '../composables/useStableImageSource'
-  import defaultLocalCover from '@shared-assets/icon/icon.png'
-  const PlayList = defineAsyncComponent(() => import('./PlayList.vue'))
+  import { getSongDisplayName } from '@shared/utils/songName'
+  import { getIndexedSong } from '@shared/utils/songList'
+  import { getSongCoverUrl, withCoverParam } from '@shared/utils/coverBackdrop'
+  import { useStableImageSource } from '@shared/composables/useStableImageSource'
+  import defaultLocalCover from '@shared/assets/icon/icon.png'
+  const PlayList = defineAsyncComponent(() => import('@shared/components/PlayList.vue'))
   const router = useRouter()
   const userStore = useUserStore()
   const playerStore = usePlayerStore()
   const otherStore = useOtherStore()
-  const { currentMusic, playing, progress, playMode, songList, songId, currentIndex, volume, time, playlistWidgetShow, lyricShow, localBase64Img, listInfo, showSongTranslation, widgetState } =storeToRefs(playerStore)
+  const { playing, progress, playMode, songList, songId, currentIndex, volume, time, playlistWidgetShow, lyricShow, localBase64Img, listInfo, showSongTranslation, widgetState } =storeToRefs(playerStore)
   const playlistWidgetLoaded = ref(false)
 
   const sliderDuration = computed(() => {
@@ -124,25 +124,10 @@
   const isInFMMode = computed(() => listInfo.value?.type === 'personalfm')
   const isIntelligenceMode = computed(() => listInfo.value?.type === 'intelligence')
 
-  // 是否为电台(DJ)模式
-  const isDjMode = computed(() => listInfo.value?.type === 'dj')
+  const djStore = useDjStore()
+  const { isDjMode, djRid, djSubed } = storeToRefs(djStore)
+  const { toggleDjSub } = djStore
 
-  // 电台订阅状态
-  const djSubed = ref(false)
-  const djRid = computed(() => (isDjMode.value && listInfo.value?.id) ? listInfo.value.id : null)
-
-  const loadDjSubStatus = async () => {
-    try {
-      if (!djRid.value) return
-      const res = await getDjDetail(djRid.value)
-      const detail = (res && (res.data || res.djRadio)) || res || {}
-      djSubed.value = !!detail.subed
-    } catch (_) {
-      djSubed.value = false
-    }
-  }
-
-  watch(djRid, () => { djSubed.value = false; if (djRid.value) loadDjSubStatus() })
   watch(playlistWidgetShow, (shown) => {
     if (shown) playlistWidgetLoaded.value = true
   })
@@ -167,18 +152,10 @@
   const displayedCurrentSongCoverUrl = useStableImageSource(currentSongCoverUrl)
   const currentSongDisplayName = computed(() => getSongDisplayName(currentSong.value, '', showSongTranslation.value))
 
-  watch(() => volume.value, () => {
-    const normalizedVolume = normalizeSliderVolume(volume.value)
-    if (normalizedVolume !== volume.value) {
-      volume.value = normalizedVolume
-      return
-    }
-    currentMusic.value?.volume?.(normalizedVolume)
-  }, { immediate: true })
-
-  const checkIsLike = computed(() => (id) => {
-    return Array.isArray(userStore.likelist) && userStore.likelist.includes(id)
-  })
+  const checkIsLike = (id) => {
+    if (id === undefined || id === null || id === '') return false
+    return userStore.likelistSet.has(String(id))
+  }
 
   const checkArtist = (artistId) => {
     if (isDjMode.value || isCurrentSirenSong.value || !artistId || !currentSong.value || currentSong.value.type == 'local') return
@@ -198,7 +175,7 @@
     const cur = currentSong.value
     if (!cur) return
     if (isDjMode.value) {
-      const rid = (listInfo.value && listInfo.value.id) || null
+      const rid = djRid.value
       if (!rid) return
       router.push('/mymusic/dj/' + rid)
       playlistWidgetShow.value = false
@@ -221,16 +198,6 @@
         otherStore.addPlaylistShow = true;
     }
   }
-
-  // 订阅/取消订阅 电台
-  const toggleDjSub = async (isSubscribe) => {
-    if (!djRid.value) return
-    try {
-      await subDj(djRid.value, isSubscribe)
-      djSubed.value = !!isSubscribe
-    } catch (_) {}
-  }
-
 </script>
 <template>
   <div class="music-widget">

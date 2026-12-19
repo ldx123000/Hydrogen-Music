@@ -56,6 +56,7 @@
   }
 
   watch(() => route.query.mode, () => {
+    if (route.name !== 'account') return
     syncModeFromRoute()
   }, { immediate: true })
 
@@ -85,7 +86,7 @@
     <div class="login-container">
       <div class="login-header">
         <div class="login-icon">
-          <img src="@shared-assets/img/netease-music.png" alt="">
+          <img src="@shared/assets/img/netease-music.png" alt="">
         </div>
         <span class="login-title">登录网易云账号</span>
       </div>

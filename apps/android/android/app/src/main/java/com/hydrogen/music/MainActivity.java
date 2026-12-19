@@ -7,6 +7,9 @@ import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
 
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.CapConfig;
+
+import org.json.JSONException;
 
 public class MainActivity extends BridgeActivity {
 
@@ -18,6 +21,24 @@ public class MainActivity extends BridgeActivity {
     /** 相邻两次返回的最小间隔，避免连按/手势抖动导致前端被连续触发。 */
     private long lastBackAt = 0L;
     private static final long BACK_THROTTLE_MS = 350L;
+
+    // Activity 退出后 Android 可能仍保留进程。Node.js 只能在一个进程内初始化一次，
+    // 重建 Bridge 时继续使用现有的本地 API 服务。load() 在主线程串行执行。
+    private static boolean nodeRuntimeStarted;
+
+    @Override
+    protected void load() {
+        if (nodeRuntimeStarted) {
+            config = CapConfig.loadDefault(this);
+            try {
+                config.getPluginConfiguration("Nodejs").getConfigJSON().put("startMode", "manual");
+            } catch (JSONException error) {
+                throw new IllegalStateException("Cannot configure Node.js startup", error);
+            }
+        }
+        super.load();
+        nodeRuntimeStarted = true;
+    }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {

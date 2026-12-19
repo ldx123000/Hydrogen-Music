@@ -1,5 +1,5 @@
 <script setup>
-  import { computed, ref, watch } from 'vue'
+  import { computed, ref, watch, inject } from 'vue'
   import { RecycleScroller } from 'vue-virtual-scroller'
   import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
   import { useUserStore } from '../store/userStore'
@@ -11,6 +11,7 @@
   import { getSongCoverUrl, withCoverParam } from '../utils/coverBackdrop'
   import { markCloudDiskSong } from '../utils/player/lyricFallback'
   import { useLocalStore } from '../store/localStore'
+  const playbackRowEvent = inject('playbackRowEvent', 'dblclick')
 
   const props = defineProps({
     items: {
@@ -131,9 +132,9 @@
   <div class="file-container">
     <RecycleScroller v-if="rows.length" class="file-list" :class="{ 'file-list-selected': hasSelection }"
       :items="rows" key-field="key" size-field="rowHeight" v-slot="{ item: row, index }">
-        <div class="list-item" :class="{ 'last-row': index === rows.length - 1 }" @dblclick="play(row.fileId)">
+        <div class="list-item" :class="{ 'last-row': index === rows.length - 1 }" @[playbackRowEvent]="play(row.fileId)">
           <div class="item-info">
-            <div class="item-img" :class="{ disabled: !row.songId }" @click="fileEdit(row.fileId)">
+            <div class="item-img" :class="{ disabled: !row.songId }" @click.stop="fileEdit(row.fileId)">
               <img v-if="row.cover" v-lazy :src="row.cover" alt="">
               <div v-else class="item-img-empty">NO COVER</div>
             </div>
@@ -151,7 +152,7 @@
             v-if="row.songId"
             class="item-check"
             :class="{ 'item-check-selected': selectedFileIds.has(row.fileId) }"
-            @click="fileEdit(row.fileId)"
+            @click.stop="fileEdit(row.fileId)"
           >
             <svg t="1671452723182" class="icon" viewBox="-150 -387 1798 1798" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="1965" width="200" height="200"><path d="M618.396098 1024L0 403.605854l140.862439-141.861464 477.533659 479.531708L1357.674146 0 1498.536585 140.862439l-880.140487 883.137561z" p-id="1966" fill="#ffffff"></path></svg>
           </div>

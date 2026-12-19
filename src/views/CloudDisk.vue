@@ -634,6 +634,10 @@
   async function getUploadedFileCover(file) {
     if (!file) return ''
 
+    // 手机文件选择器只提供 File，直接从标签区读取，避免复制整首无损音频。
+    if (globalThis.windowApi?.getAudioCoverFromFile) {
+      return windowApi.getAudioCoverFromFile(file).catch(() => '')
+    }
     try {
       const filePath = typeof windowApi !== 'undefined' && typeof windowApi.getPathForFile === 'function'
         ? windowApi.getPathForFile(file)

@@ -2,13 +2,13 @@
   import { computed } from 'vue'
   import { useRouter } from 'vue-router'
   import LibraryType from '../components/LibraryType.vue'
-  import LibraryList from '../components/LibraryList.vue'
-  import DownloadList from '../components/DownloadList.vue'
+  import LibraryList from '@shared/components/LibraryList.vue'
+  import DownloadList from '@shared/components/DownloadList.vue'
   import LocalMusicList from '../components/LocalMusicList.vue'
-  import { useUserStore } from '../store/userStore'
-  import { usePlayerStore } from '../store/playerStore'
-  import { useLibraryStore } from '../store/libraryStore'
-  import { useLocalStore } from '../store/localStore';
+  import { useUserStore } from '@shared/store/userStore'
+  import { usePlayerStore } from '@shared/store/playerStore'
+  import { useLibraryStore } from '@shared/store/libraryStore'
+  import { useLocalStore } from '@shared/store/localStore';
   import { storeToRefs } from 'pinia'
   const router = useRouter()
   const libraryStore = useLibraryStore()
@@ -17,7 +17,7 @@
   const { user } = storeToRefs(userStore)
   const playerStore = usePlayerStore()
   const localStore = useLocalStore()
-  const { downloadedMusicFolder, localMusicFolder, localMusicClassify, downloadedFolderSettings, localFolderSettings } = storeToRefs(localStore)
+  const { downloadedMusicFolder, localMusicFolder, localMusicClassify, localFolderSettings } = storeToRefs(localStore)
 
   /**
    * 传给 LocalMusicList 的 folderlist 必须是**数组**。
@@ -56,7 +56,7 @@
       <DownloadList v-if="!userStore.localOnlyMode" v-show="listType1 == 2 && listType2 == 0" class="download-list"></DownloadList>
       <LocalMusicList :folderlist="downloadedFolderList" type="downloaded" v-if="!userStore.localOnlyMode && downloadedMusicFolder" v-show="listType1 == 2 && listType2 == 1" class="local-list"></LocalMusicList>
       <LocalMusicList :folderlist="localFolderList" :classifylist="localMusicClassify" type="local" v-if="localMusicFolder" v-show="listType1 == 3" class="local-list"></LocalMusicList>
-      <div class="no-folder" @click="router.push('/settings')" v-if="!userStore.localOnlyMode && !downloadedFolderSettings && !localStore.publicDownloads && listType1 == 2 && listType2 == 1">去设置下载地址</div>
+      <div class="no-folder" @click="router.push('/settings')" v-if="!userStore.localOnlyMode && !localStore.canDownload && listType1 == 2 && listType2 == 1">去设置下载地址</div>
       <div class="no-folder" @click="router.push('/settings')" v-if="localFolderSettings.length == 0 && listType1 == 3">去设置扫描地址</div>
     </div>
       <div class="library-view" :class="{'library-view-nologin': !user && !userStore.localOnlyMode}">

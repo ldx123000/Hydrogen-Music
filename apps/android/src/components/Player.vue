@@ -1,26 +1,26 @@
 <script setup>
-import ListenTogetherButton from './ListenTogetherButton.vue'
+import ListenTogetherButton from '@shared/components/ListenTogetherButton.vue'
 import ListenTogether from './ListenTogether.vue'
 import { computed, defineAsyncComponent, ref, onMounted, onUnmounted, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { songTime2 } from '../utils/time';
+import { songTime2 } from '@shared/utils/time';
 import VueSlider from 'vue-slider-component';
-import OverflowMarquee from './base/OverflowMarquee.vue';
-import { startMusic, pauseMusic, playLast, playNext, changeProgress, changePlayMode, prefetchIntelligenceMode, likeSong, changeProgressByDragStart, changeProgressByDragEnd } from '../utils/player/lazy';
-import { getDjDetail, subDj } from '../api/dj';
-import { useUserStore } from '../store/userStore';
-import { usePlayerStore } from '../store/playerStore';
-import { useLocalStore } from '../store/localStore';
-import { useOtherStore } from '../store/otherStore';
+import OverflowMarquee from '@shared/components/base/OverflowMarquee.vue';
+import { startMusic, pauseMusic, playLast, playNext, changeProgress, changePlayMode, prefetchIntelligenceMode, likeSong, changeProgressByDragStart, changeProgressByDragEnd } from '@shared/utils/player/lazy';
+import { useDjStore } from '@shared/store/djStore';
+import { useUserStore } from '@shared/store/userStore';
+import { usePlayerStore } from '@shared/store/playerStore';
+import { useLocalStore } from '@shared/store/localStore';
+import { useOtherStore } from '@shared/store/otherStore';
 import { storeToRefs } from 'pinia';
-import { toggleDesktopLyric } from '../utils/desktopLyric';
-import { getSongCoverUrl, withCoverParam } from '../utils/coverBackdrop';
-import { getSongDisplayName } from '../utils/songName';
-import { getIndexedSong } from '../utils/songList';
-import { useStableImageSource } from '../composables/useStableImageSource';
+import { toggleDesktopLyric } from '@shared/utils/desktopLyric';
+import { getSongCoverUrl, withCoverParam } from '@shared/utils/coverBackdrop';
+import { getSongDisplayName } from '@shared/utils/songName';
+import { getIndexedSong } from '@shared/utils/songList';
+import { useStableImageSource } from '@shared/composables/useStableImageSource';
 import { useIsMobile } from '../composables/useIsMobile';
-import AudioVisualizer from './AudioVisualizer.vue';
-import defaultLocalCover from '@shared-assets/icon/icon.png';
+import AudioVisualizer from '@shared/components/AudioVisualizer.vue';
+import defaultLocalCover from '@shared/assets/icon/icon.png';
 
 // 移动端在封面下方额外渲染一条音乐波形（见模板里的 .hm-player-wave）
 const isMobile = useIsMobile();
@@ -45,7 +45,7 @@ const currentLyricTrans = computed(() => {
     return item ? (item.tlyric || '') : ''
 });
 
-const PlayList = defineAsyncComponent(() => import('./PlayList.vue'));
+const PlayList = defineAsyncComponent(() => import('@shared/components/PlayList.vue'));
 
 // 定义 props 和 emit
 const props = defineProps({
@@ -216,8 +216,9 @@ const safeVolume = computed({
 const isInFMMode = computed(() => listInfo.value?.type === 'personalfm');
 const isIntelligenceMode = computed(() => listInfo.value?.type === 'intelligence');
 
-// 是否为电台(DJ)模式
-const isDjMode = computed(() => listInfo.value?.type === 'dj');
+const djStore = useDjStore();
+const { isDjMode, djRid, djSubed } = storeToRefs(djStore);
+const { toggleDjSub } = djStore;
 const currentSong = computed(() => getIndexedSong(songList.value, currentIndex.value));
 const currentSongArtists = computed(() => Array.isArray(currentSong.value?.ar) ? currentSong.value.ar : []);
 const isCurrentSirenSong = computed(() => currentSong.value?.source === 'siren');
@@ -231,32 +232,14 @@ const currentSongCoverUrl = computed(() => {
 });
 const displayedRemoteCoverUrl = useStableImageSource(currentSongCoverUrl);
 
-// 当前电台订阅状态与rid
-const djSubed = ref(false);
-const djRid = computed(() => (isDjMode.value && listInfo.value?.id ? listInfo.value.id : null));
-
-const loadDjSubStatus = async () => {
-    try {
-        if (!djRid.value) return;
-        const res = await getDjDetail(djRid.value);
-        const detail = (res && (res.data || res.djRadio)) || res || {};
-        djSubed.value = !!detail.subed;
-    } catch (_) {
-        djSubed.value = false;
-    }
-};
-
-watch(djRid, () => {
-    djSubed.value = false;
-    if (djRid.value) loadDjSubStatus();
-});
 watch(playlistWidgetShow, shown => {
     if (shown) playlistWidgetLoaded.value = true;
 });
 
-const checkIsLike = computed(() => id => {
-    return Array.isArray(userStore.likelist) && userStore.likelist.includes(id);
-});
+const checkIsLike = id => {
+    if (id === undefined || id === null || id === '') return false;
+    return userStore.likelistSet.has(String(id));
+};
 
 // 智能判断当前歌曲有哪些类型的歌词
 const hasOriginalLyric = computed(() => {
@@ -279,7 +262,7 @@ const toAlbum = () => {
     if (!song) return;
     // 电台节目：打开“收藏-电台”的大右侧详情界面
     if (isDjMode.value) {
-        const rid = (listInfo.value && listInfo.value.id) || null;
+        const rid = djRid.value;
         if (!rid) return;
         router.push('/mymusic/dj/' + rid);
         widgetState.value = true;
@@ -344,17 +327,6 @@ const addToPlaylist = () => {
     if (song && song.type !== 'local' && song.source !== 'siren') {
         otherStore.selectedItem = song;
         otherStore.addPlaylistShow = true;
-    }
-};
-
-// 订阅/取消订阅 电台
-const toggleDjSub = async isSubscribe => {
-    if (!djRid.value) return;
-    try {
-        await subDj(djRid.value, isSubscribe);
-        djSubed.value = !!isSubscribe;
-    } catch (_) {
-        // 忽略错误，保留原状态
     }
 };
 </script>

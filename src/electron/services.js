@@ -1,5 +1,5 @@
 const http = require('http')
-const path = require('path')
+const getNcmApiModuleDefs = require('../shared/ncmApiModules.cjs')
 const { setTimeout: delay } = require('node:timers/promises')
 
 const API_PORT = 36530
@@ -86,29 +86,6 @@ async function waitForApiReachable(url, timeoutMs = API_READY_TIMEOUT_MS, interv
     }
 
     throw lastError || new Error('ncm-api-unreachable')
-}
-
-async function getNcmApiModuleDefs(enhancedApi) {
-    if (!enhancedApi || typeof enhancedApi.getModulesDefinitions !== 'function') return undefined
-
-    const moduleRoot = path.join(path.dirname(require.resolve('@neteasecloudmusicapienhanced/api')), 'module')
-    const moduleDefs = await enhancedApi.getModulesDefinitions(moduleRoot, {
-        'daily_signin.js': '/daily_signin',
-        'fm_trash.js': '/fm_trash',
-        'personal_fm.js': '/personal_fm',
-    })
-    const cloudModule = require('./ncmCloudUpload')
-
-    return moduleDefs.map(moduleDef => {
-        if (moduleDef && moduleDef.identifier === 'cloud') {
-            return {
-                ...moduleDef,
-                route: '/cloud',
-                module: cloudModule,
-            }
-        }
-        return moduleDef
-    })
 }
 
 module.exports = async function startNeteaseMusicApi() {

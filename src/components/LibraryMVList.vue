@@ -1,6 +1,8 @@
 <script setup>
+  import { inject } from 'vue'
   import { formatTime } from '../utils/time'
   import { useOtherStore } from '../store/otherStore'
+  const playbackRowEvent = inject('playbackRowEvent', 'dblclick')
   const otherStore = useOtherStore()
 
   const props = defineProps(['mvlist'])
@@ -14,7 +16,7 @@
 <template>
   <div class="library-content">
     <div class="library-mv-list">
-        <div class="list-item" :class="{'list-item-selected': otherStore.currentVideoId == item.id}"  @dblclick="playMV(item)" v-for="(item, index) in props.mvlist" :key="item.id || index">
+        <div class="list-item" :class="{'list-item-selected': otherStore.currentVideoId == item.id}"  @[playbackRowEvent]="playMV(item)" v-for="(item, index) in props.mvlist" :key="item.id || index">
             <div class="item-title">
                 <div class="item-img">
                     <img v-lazy :src="item.imgurl + '?param=176y99'" alt="">

@@ -13,7 +13,7 @@ import {
     isMatchedSourcePlaybackInfo,
     resolveSongPlaybackInfo,
 } from './trackResolver'
-import { createDecodedAudioPlayer } from './webAudioGapless'
+import { canFade, preloadAudio } from '@/utils/player/audioRuntime.mjs'
 
 const playerStore = usePlayerStore(pinia)
 const {
@@ -36,6 +36,7 @@ const GAPLESS_MONITOR_WINDOW_SECONDS = GAPLESS_EARLY_START_SECONDS + 1
 
 export function createGaplessController({
     getCurrentSong,
+    createPlaybackHowl,
     getCurrentHowl,
     isCurrentHowl,
     isPersonalFMContext,
@@ -95,7 +96,7 @@ export function createGaplessController({
     }
 
     function clearPreloadIfMatches(playback) {
-        if (gaplessPreload?.howl === playback) gaplessPreload = null
+        if (gaplessPreload?.howl === playback) clearGaplessPreload(false)
     }
 
     function clearUnusedPreloadForNextSong(nextSong) {
@@ -155,7 +156,8 @@ export function createGaplessController({
                     return null
                 }
 
-                const nextHowl = await createDecodedAudioPlayer(playbackInfo.url, {
+                const nextHowl = await preloadAudio(playbackInfo.url, {
+                    createPlaybackHowl,
                     localPath: playbackInfo.localPath,
                     isCurrent,
                 })
@@ -165,7 +167,8 @@ export function createGaplessController({
                     return null
                 }
                 nextHowl.__hmExpectedDuration = getPlaybackDurationSeconds(playbackInfo, song.id)
-                nextHowl.__hmTrustNativeDuration = true
+                nextHowl.__hmTrustNativeDuration = !!(nextHowl.__hmWebAudioPlayer || playbackInfo.localPath)
+                nextHowl.__hmPlaybackSource = playbackInfo.source || playbackInfo.trackInfo?.source || 'netease'
                 const entry = {
                     key,
                     song,
@@ -174,7 +177,7 @@ export function createGaplessController({
                     quality: preferredQuality,
                     trackInfo: playbackInfo.trackInfo,
                     expectedDuration: nextHowl.__hmExpectedDuration,
-                    source: playbackInfo.source || playbackInfo.trackInfo?.source || 'netease',
+                    source: nextHowl.__hmPlaybackSource,
                     howl: markRaw(nextHowl),
                     createdAt: Date.now(),
                 }
@@ -209,6 +212,10 @@ export function createGaplessController({
         if (!previousHowl || previousHowl === nextHowl) return
 
         stopPreviousPlayback()
+        if (!canFade()) {
+            previousHowl.unload?.()
+            return
+        }
         // 淡出完成、超时、暂停和静音都可能触发清理，只释放一次。
         const finish = () => {
             if (finishFadeOut !== finish) return
@@ -316,6 +323,8 @@ export function createGaplessController({
         const entry = gaplessPreload
         const target = getGaplessStartTarget(entry)
         if (!target || !isGaplessPreloadUsable(entry, target.song)) return false
+        // 流式预载仍在等待首帧时，保留当前曲直到自然结束。
+        if (options.early && (!canFade() || entry.howl.state() !== 'loaded')) return false
 
         return startGaplessTarget(target, entry, options)
     }

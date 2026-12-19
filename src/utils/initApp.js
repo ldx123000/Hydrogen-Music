@@ -52,7 +52,7 @@ function applyLocalSettings(settings, { hydrateLocalMusic = false, silentScan = 
 
     // 启动时沿用磁盘缓存。只有已配置的目录被替换或移除，才需要取消旧扫描。
     if (downloadChanged || localChanged) localAssets.clear()
-    if (downloadChanged && localStore.downloadedFolderSettings) {
+    if (downloadChanged && localStore.canDownload) {
         localStore.downloadedMusicFolder = null
         localStore.updateLookupIndex('downloaded')
         windowApi.clearLocalMusicData('downloaded')
@@ -69,7 +69,7 @@ function applyLocalSettings(settings, { hydrateLocalMusic = false, silentScan = 
     localStore.quitApp = settings.other.quitApp
 
     if (!hydrateLocalMusic) return
-    if (downloadFolder && !localStore.downloadedMusicFolder) {
+    if (localStore.canDownload && !localStore.downloadedMusicFolder) {
         scanMusicDeferred({ type: 'downloaded', refresh: false, silent: silentScan })
     }
     if (localFolder.length && !localStore.localMusicFolder) {
@@ -196,9 +196,10 @@ async function runBaseAppInit() {
         userStore.clearBiliAccountState()
     }
 
-    const [settings, downloadManager] = await Promise.all([
-        getSettingsSnapshot(), import('./downloadManager'), initPlayerExternalBridge(),
+    const [settings, downloadManager, storage] = await Promise.all([
+        getSettingsSnapshot(), import('./downloadManager'), windowApi.getStorageSupport?.(), initPlayerExternalBridge(),
     ])
+    localStore.publicDownloads = storage?.publicDownloads === true
     downloadManager.initDownloadManager()
     applySettingsSnapshot(settings, { hydrateLocalMusic: false })
     resetStartupPlayerState()
@@ -220,7 +221,8 @@ async function runDeferredAppInit() {
     // 基础阶段已经应用过字体、音质和播放器选项，空闲时只启动目录加载。
     const settings = getCachedSettingsSnapshot()
     applyLocalSettings(settings, { hydrateLocalMusic: true })
-    const mediaSessionReadyPromise = import('./mediaSession').then(({ initMediaSession }) => initMediaSession())
+    const mediaSessionReadyPromise = windowApi.nativeMediaSession ? null : import('./mediaSession')
+        .then(({ initMediaSession }) => initMediaSession())
         .catch(error => console.warn('初始化系统媒体控制失败:', error))
 
     const accountReady = userStore.localOnlyMode ? null : initializeCurrentAccountSession()

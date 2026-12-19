@@ -4,9 +4,10 @@ import { createNcmAdapter } from '../shared/ncmAdapter.mjs'
 import { buildAuthCookieString, getCookie, isLogin } from './authority'
 import { needsTimestamp } from './cacheInvalidation'
 
+const webApiBase = globalThis.windowApi?.ncmApiBase
 const request = axios.create({
   adapter: createNcmAdapter(axios),
-  baseURL: 'http://localhost:36530',
+  baseURL: webApiBase || 'http://localhost:36530',
   withCredentials: true,
   timeout: 10000,
 })
@@ -53,7 +54,9 @@ function ensureNcmApiReady() {
     return ncmApiReadyPromise
   }
 
-  ncmApiReadyPromise = waitWithTimeout(windowApi.whenNcmApiReady(), NCM_API_READY_TIMEOUT_MS)
+  // Android 的内嵌服务自行探测端口并控制冷启动超时。
+  const ready = windowApi.whenNcmApiReady()
+  ncmApiReadyPromise = (webApiBase ? ready : waitWithTimeout(ready, NCM_API_READY_TIMEOUT_MS))
     .then(payload => payload && typeof payload === 'object' ? payload : { ready: true })
     .catch((error) => ({
       ready: false,
@@ -94,7 +97,10 @@ function isAuthApi(url) {
 }
 
 request.interceptors.request.use(async function (config) {
-  await ensureNcmApiReady()
+  const ready = await ensureNcmApiReady()
+  if (webApiBase && !ready.ready) {
+    throw new axios.AxiosError(ready.error, 'ERR_NCM_NOT_READY', config)
+  }
   config.params = config.params || {}
   config.headers = config.headers || {}
 
@@ -148,7 +154,8 @@ request.interceptors.response.use(function (response) {
     || url === '/playlist/tracks'
     || error?.config?.suppressGlobalNotice === true
   if (!suppressGlobalNotice) {
-    if (msg) notifyRequest(`请求错误：${msg}`, 2)
+    if (error?.code === 'ERR_NCM_NOT_READY') notifyRequest(error.message, 3)
+    else if (msg) notifyRequest(`请求错误：${msg}`, 2)
     else if (status) notifyRequest(`请求错误 (${status})`, 2)
     else notifyRequest('请求错误', 2)
   }

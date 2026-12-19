@@ -1,22 +1,28 @@
-// 必须最先执行：在浏览器/手机环境下补齐 windowApi 等 Electron 注入对象，
-// 否则后续组件里任何一处裸调用都会导致白屏。
+// 部分系统 WebView 缺少共享设置、曲库和标签解析器用到的 API。
+import 'core-js/modules/es.object.has-own'
+import 'core-js/modules/es.array.at'
+import 'core-js/modules/es.array.find-last'
+import 'core-js/modules/web.structured-clone'
+// 创建 store 之前先注入 windowApi。
 import './utils/webBridge'
 import { createApp } from 'vue'
-import { installLogSanitizer } from './utils/logSanitizer'
+import { installLogSanitizer } from '@shared/shared/logSanitizer.mjs'
 import App from './App.vue'
 import router from './router/router.js'
-import pinia from './store/pinia'
-import lazy from './utils/lazy'
-import './assets/css/style.css'
-import './assets/css/reset.css'
-import './assets/css/common.css'
-import '@shared-assets/css/fonts.css'
+import pinia from '@shared/store/pinia'
+import lazy from '@shared/utils/lazy'
+import '@shared/assets/css/style.css'
+import '@shared/assets/css/reset.css'
+import '@shared/assets/css/common.css'
+import '@shared/assets/css/fonts.css'
 import './assets/css/theme.css'
 import './assets/css/mobile.css'
-import { initTheme } from './utils/theme'
-import { init } from './utils/initApp'
+import { initTheme } from '@shared/utils/theme'
+import { init } from '@shared/utils/initApp'
+import { installCoverRetry } from './utils/coverRetry'
 
 installLogSanitizer()
+installCoverRetry()
 
 const app = createApp(App)
 app.use(router)
@@ -26,7 +32,7 @@ app.directive('lazy', lazy)
 initTheme()
 app.mount('#app')
 
-void init().catch(() => {})
+void init().catch(error => console.error('初始化应用失败', error))
 
 // Prevent default browser file open on drag/drop globally
 window.addEventListener('dragover', (e) => {

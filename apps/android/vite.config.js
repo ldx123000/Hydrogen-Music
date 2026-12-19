@@ -8,9 +8,15 @@ export default defineConfig({
   base: './',
   define: { __APP_VERSION__: JSON.stringify(packageJson.version) },
   resolve: {
+    // 共享源码也必须使用 Android 安装的依赖，特别是 Vue 和 Pinia 的单例。
+    dedupe: [
+      'vue', 'vue-router', 'pinia', 'axios', 'howler', 'js-cookie', 'opencc-js',
+      'music-metadata', 'nanoid', 'plyr', 'qrcode', 'vue-slider-component', 'vue-virtual-scroller',
+    ],
     alias: {
       '@': resolve(__dirname, 'src'),
-      '@shared-assets': resolve(__dirname, '../../src/assets'),
+      '@shared': resolve(__dirname, '../../src'),
+      '@plyr': resolve(__dirname, 'node_modules/plyr/dist'),
     },
   },
   build: {

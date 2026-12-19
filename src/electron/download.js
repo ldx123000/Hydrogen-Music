@@ -1,6 +1,6 @@
 const { ipcMain } = require('electron')
 const { prepareDownloadDestination, writeLyricFileIfNeeded } = require('./downloadFiles')
-const { buildDownloadLyrics } = require('./downloadLyrics')
+const { buildDownloadLyrics } = require('../shared/downloadLyrics.mjs')
 const axios = require('axios')
 const path = require('path')
 const { spawn } = require('child_process')

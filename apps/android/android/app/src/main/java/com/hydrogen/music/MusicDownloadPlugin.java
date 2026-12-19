@@ -3,13 +3,15 @@ package com.hydrogen.music;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.provider.DocumentsContract;
+import android.provider.DocumentsContract.Document;
 import android.provider.MediaStore;
-import android.util.Log;
-import android.util.Base64;
 import android.util.AtomicFile;
+import android.util.Log;
 import android.webkit.MimeTypeMap;
 
 import com.getcapacitor.JSObject;
@@ -18,46 +20,32 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
-import java.io.ByteArrayOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
-import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
-/**
- * Android 音乐下载。
- *
- * 为什么需要它：桌面端下载完全依赖 Electron 主进程（src/electron/download.js，
- * 405 行：真实下载器 + ID3 标签写入 + 封面/歌词嵌入 + 进度/暂停/取消）。
- * webBridge 在安卓上把 windowApi.download 兜成了空函数，所以点下载没有任何反应。
- *
- * 本插件实现同一套契约：
- *   download({ url, name, type, id, source, lyrics, coverUrl, artists, album })
- *     → 边下边发 downloadProgress 事件；成功后发 downloadNext；失败发 downloadError(code)
- *   pause / resume / cancel 由前端 downloadManager 调用
- *
- * 技术要求：
- *   · 不引入任何第三方依赖（本工程不跑 cap sync，避免 Gradle 联网拉包）
- *   · 下载到 App 私有 cache，再复制到用户授权的目录（SAF），避免直接写 content:// 的复杂度
- *   · MP3 用自实现的 ID3v2.3 写入标题/歌手/专辑/内嵌封面
- *   · 未授权目录时返回 noSavePath，前端会提示"请先在设置中设置下载目录"
- */
+/** JS 队列一次只派发一首。无论成功、失败还是取消，均在释放资源后通知队列继续。 */
 @CapacitorPlugin(name = "MusicDownload")
 public class MusicDownloadPlugin extends Plugin {
-
     private static final int BUFFER_SIZE = 64 * 1024;
-
-    /** 取消/暂停标志按歌曲 id 记录（同一时刻只会有一个下载在跑）。 */
-    private static volatile String activeId = null;
-    private static volatile boolean cancelRequested = false;
-    private static volatile boolean pauseRequested = false;
-
-    // ---------------------------------------------------------------- 对外方法
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private volatile boolean cancelled;
+    private volatile boolean paused;
+    private volatile HttpURLConnection connection;
 
     @PluginMethod
     public void getStorageSupport(PluginCall call) {
@@ -68,188 +56,177 @@ public class MusicDownloadPlugin extends Plugin {
 
     @PluginMethod
     public void download(PluginCall call) {
-        final String url = call.getString("url");
-        final String name = call.getString("name", "未知歌曲");
-        final String type = call.getString("type", "mp3");
-        final String id = call.getString("id", "");
-        final String album = call.getString("album", "");
-        final String coverUrl = call.getString("coverUrl");
-        final String artists = joinArtists(call);
-        final String lyricText = extractLyric(call);
-        final boolean saveLyricFile = Boolean.TRUE.equals(call.getBoolean("saveLyricFile", false));
-
-        final String folder = call.getString("folder");
-        final Uri tree = folder == null || folder.isEmpty() ? null : Uri.parse(folder);
-        if (tree == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            notifyError("noSavePath");
-            call.resolve();
-            return;
-        }
-
-        // 结果先回给 JS，真正的下载在后台线程继续（与桌面端"下载是异步长任务"一致）
+        // 先初始化再入队，避免后台线程覆盖刚收到的暂停或取消。
+        paused = false;
+        cancelled = false;
+        JSObject options = call.getData();
+        worker.execute(() -> runDownload(options));
         call.resolve();
-
-        new Thread(() -> runDownload(url, name, type, id, album, coverUrl, artists, lyricText, saveLyricFile, tree)).start();
     }
 
     @PluginMethod
     public void pause(PluginCall call) {
-        pauseRequested = true;
+        paused = true;
         call.resolve();
     }
 
     @PluginMethod
-    public void resume(PluginCall call) {
-        pauseRequested = false;
+    public synchronized void resume(PluginCall call) {
+        paused = false;
+        notifyAll();
         call.resolve();
     }
 
     @PluginMethod
     public void cancel(PluginCall call) {
-        cancelRequested = true;
-        pauseRequested = false;
+        cancelDownload();
         call.resolve();
     }
 
-    // ---------------------------------------------------------------- 下载主流程
+    private synchronized void cancelDownload() {
+        cancelled = true;
+        paused = false;
+        notifyAll();
+        HttpURLConnection pending = connection;
+        if (pending != null) pending.disconnect();
+    }
 
-    private void runDownload(String url, String name, String type, String id, String album,
-                             String coverUrl, String artists, String lyricText,
-                             boolean saveLyricFile, Uri tree) {
-        activeId = id;
-        cancelRequested = false;
-        pauseRequested = false;
+    @Override
+    protected void handleOnDestroy() {
+        cancelDownload();
+        worker.shutdownNow();
+        super.handleOnDestroy();
+    }
 
-        File tempFile = null;
+    private synchronized void checkDownload() throws IOException {
+        while (paused && !cancelled) {
+            try {
+                wait();
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException();
+            }
+        }
+        if (cancelled) throw new InterruptedIOException();
+    }
+
+    private void runDownload(JSObject options) {
+        File temp = null;
         try {
+            String folder = options.getString("folder", "");
+            Uri tree = folder.isEmpty() ? null : Uri.parse(folder);
+            if (tree == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                notifyError("noSavePath");
+                return;
+            }
             if (tree != null) {
                 try {
                     MusicDocuments.requireDirectory(getContext().getContentResolver(), tree, true);
                 } catch (Exception error) {
-                    notifyError("saveFailed:" + error.getMessage());
+                    notifyError("downloadPathUnavailable");
                     return;
                 }
             }
-            String ext = normalizeExt(type);
-            String fileName = sanitizeFileName(name) + "." + ext;
-            tempFile = new File(getContext().getCacheDir(), "hm_dl_" + System.currentTimeMillis() + "." + ext);
+            String title = options.getString("name", "未知歌曲");
+            String ext = normalizeExt(options.getString("type", "mp3"));
+            String id = options.getString("id", "");
+            temp = File.createTempFile("hm_dl_", "." + ext, getContext().getCacheDir());
+            downloadToFile(options.getString("url"), temp, id);
+            checkDownload();
+            ext = DownloadTags.audioExtension(temp, ext);
 
-            // 1) 下载到缓存
-            if (!downloadToFile(url, tempFile, id)) {
-                if (cancelRequested) { notifyError("cancelled"); return; }
-                notifyError("downloadFailed");
-                return;
-            }
-
-            // 2) 写入标签，让系统与其它播放器、以及本 App 的本地扫描都能识别歌名/歌手/封面。
-            //    mp3 → ID3v2.3；flac → Vorbis Comment。其它格式保持原样（不动音频数据）。
-            byte[] coverBytes = coverUrl != null && !coverUrl.isEmpty() ? fetchBytes(coverUrl) : null;
-            try {
-                if ("mp3".equals(ext)) {
-                    writeId3v23(tempFile, name, artists, album, coverBytes);
-                } else if ("flac".equals(ext)) {
-                    writeFlacVorbisComment(tempFile, name, artists, album, coverBytes);
-                }
-            } catch (Throwable ignored) {
-                // 标签写入失败不影响文件本身可用
-            }
-
-            Uri saved;
-            try (InputStream audio = new java.io.FileInputStream(tempFile)) {
-                saved = saveToDestination(tree, fileName, audio);
-            } catch (Exception error) {
-                notifyError("saveFailed:" + error.getMessage());
-                return;
-            }
-
-            if (coverBytes != null && coverBytes.length > 0) {
+            byte[] cover = null;
+            String coverUrl = options.getString("coverUrl", "");
+            if (!coverUrl.isEmpty()) {
                 try {
-                    writePrivateCover(saved, coverBytes);
-                } catch (Exception error) {
-                    Log.w("MusicDownload", "Could not save cover for " + saved, error);
+                    cover = CoverArt.forTag(coverUrl);
+                } catch (IOException | RuntimeException error) {
+                    Log.w("MusicDownload", "Could not load artwork", error);
                 }
             }
-            if (saveLyricFile && lyricText != null && !lyricText.isEmpty()) {
-                try {
-                    String actualName = MusicDocuments.displayName(getContext().getContentResolver(), saved);
-                    int dot = actualName.lastIndexOf('.');
-                    String lyricName = (dot > 0 ? actualName.substring(0, dot) : actualName) + ".lrc";
-                    try (InputStream lyrics = new java.io.ByteArrayInputStream(lyricText.getBytes("UTF-8"))) {
-                        Uri lyric = saveToDestination(tree, lyricName, lyrics);
+            JSObject lyrics = options.getJSObject("lyrics", new JSObject());
+            String sidecar = options.optBoolean("saveLyricFile") ? lyrics.getString("lrc", "") : "";
+            String artists = joinArtists(options);
+            DownloadTags tags = new DownloadTags(title, artists, options.getString("album", ""),
+                    lyrics.getString("embedded", ""), cover);
+            checkDownload();
+            try (InputStream audio = openAudio(temp, ext, tags)) {
+                Destination destination = new Destination(tree, sanitizeFileName(title),
+                        options.optBoolean("createSongFolder"));
+                Uri saved = destination.save(destination.stem + "." + ext, audio);
+                if (cover != null) {
+                    try {
+                        writePrivateCover(saved, cover);
+                    } catch (Exception error) {
+                        Log.w("MusicDownload", "Could not save private cover", error);
+                    }
+                }
+                if (!sidecar.isEmpty()) {
+                    try {
+                        String name = MusicDocuments.displayName(getContext().getContentResolver(), saved);
+                        int dot = name.lastIndexOf('.');
+                        String lyricName = (dot > 0 ? name.substring(0, dot) : name) + ".lrc";
+                        Uri lyric = destination.save(lyricName, new ByteArrayInputStream(sidecar.getBytes(StandardCharsets.UTF_8)));
                         getContext().getSharedPreferences("download_lyrics", Context.MODE_PRIVATE).edit()
                                 .putString(MusicDocuments.assetKey(getContext(), saved), lyric.toString()).apply();
+                    } catch (Exception error) {
+                        Log.w("MusicDownload", "Could not save lyrics", error);
+                        notifyError("lyricSaveFailed");
                     }
-                } catch (Exception error) {
-                    Log.w("MusicDownload", "Could not save lyrics for " + saved, error);
-                    notifyError("lyricSaveFailed");
                 }
+                notifyProgress(id, 100);
+            } catch (Exception error) {
+                if (!cancelled) Log.w("MusicDownload", "Could not save audio", error);
+                notifyError(cancelled ? "cancelled" : "downloadPathUnavailable");
             }
-
-            notifyNext();
-        } catch (Throwable error) {
-            notifyError("downloadFailed");
+        } catch (Exception error) {
+            if (!cancelled) Log.w("MusicDownload", "Download failed", error);
+            notifyError(cancelled ? "cancelled" : "downloadFailed");
         } finally {
-            if (tempFile != null) {
-                //noinspection ResultOfMethodCallIgnored
-                tempFile.delete();
-            }
-            activeId = null;
+            if (temp != null && !temp.delete()) Log.w("MusicDownload", "Could not remove temporary audio");
+            notifyListeners("downloadNext", new JSObject());
         }
     }
 
-    /** 下载到本地文件；返回是否成功。过程中发 progress 事件、响应暂停/取消。 */
-    private boolean downloadToFile(String urlString, File target, String id) {
-        HttpURLConnection conn = null;
+    private InputStream openAudio(File temp, String ext, DownloadTags tags) throws IOException {
         try {
-            URL url = new URL(urlString);
-            conn = (HttpURLConnection) url.openConnection();
+            return tags.open(temp, ext);
+        } catch (IOException | RuntimeException error) {
+            Log.w("MusicDownload", "Keeping original audio tags", error);
+            return new FileInputStream(temp);
+        }
+    }
+
+    private void downloadToFile(String url, File target, String id) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        connection = conn;
+        try {
+            checkDownload();
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(30000);
-            conn.setInstanceFollowRedirects(true);
             conn.setRequestProperty("User-Agent", "HydrogenMusic/1.0 (Android)");
-            conn.connect();
-
             int code = conn.getResponseCode();
-            if (code < 200 || code >= 300) return false;
-
+            if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
             long total = conn.getContentLengthLong();
             long read = 0;
             int lastPercent = -1;
-
-            try (InputStream in = conn.getInputStream();
-                 OutputStream out = new FileOutputStream(target)) {
+            try (InputStream in = conn.getInputStream(); OutputStream out = new FileOutputStream(target)) {
                 byte[] buffer = new byte[BUFFER_SIZE];
                 int len;
-                while ((len = in.read(buffer)) > 0) {
-                    if (cancelRequested) return false;
-
-                    // 暂停：原地等待（保持连接），直到 resume 或 cancel
-                    while (pauseRequested && !cancelRequested) {
-                        try { Thread.sleep(200); } catch (InterruptedException ignored) { }
-                    }
-                    if (cancelRequested) return false;
-
+                while ((len = in.read(buffer)) != -1) {
+                    checkDownload();
                     out.write(buffer, 0, len);
                     read += len;
-
                     if (total > 0) {
-                        int percent = (int) Math.min(100, (read * 100 / total));
-                        if (percent != lastPercent) {
-                            lastPercent = percent;
-                            notifyProgress(id, percent);
-                        }
+                        int percent = (int) Math.min(99, read * 100 / total);
+                        if (percent != lastPercent) notifyProgress(id, lastPercent = percent);
                     }
                 }
-                out.flush();
             }
-            notifyProgress(id, 100);
-            return true;
-        } catch (Throwable error) {
-            return false;
+            if (read == 0 || (total >= 0 && read != total)) throw new IOException("Incomplete audio");
         } finally {
-            if (conn != null) {
-                try { conn.disconnect(); } catch (Throwable ignored) { }
-            }
+            connection = null;
+            conn.disconnect();
         }
     }
 
@@ -266,139 +243,162 @@ public class MusicDownloadPlugin extends Plugin {
         }
     }
 
-    private Uri saveToDestination(Uri tree, String name, InputStream source) throws IOException {
-        ContentResolver resolver = getContext().getContentResolver();
-        Uri created;
-        if (tree != null) {
-            created = DocumentsContract.createDocument(resolver, MusicDocuments.root(tree), guessMime(name), name);
-        } else {
-            ContentValues values = new ContentValues();
-            values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-            values.put(MediaStore.MediaColumns.MIME_TYPE, guessMime(name));
-            values.put(MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
-            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-            created = resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
+    /** SAF 使用真实的 document URI，系统 Download 则使用 MediaStore 的相对路径。 */
+    private final class Destination {
+        final ContentResolver resolver = getContext().getContentResolver();
+        final Uri parent;
+        final String relativePath;
+        final String stem;
+
+        Destination(Uri tree, String title, boolean createFolder) throws IOException {
+            Uri dir = tree == null ? null : MusicDocuments.root(tree);
+            if (dir != null && createFolder) dir = songDirectory(dir, title);
+            parent = dir;
+            relativePath = Environment.DIRECTORY_DOWNLOADS + "/" + (createFolder ? title + "/" : "");
+            // 即使不写外置歌词，也要避开同名 LRC、TXT 和不同格式的音频。
+            Set<String> used = new HashSet<>();
+            try (Cursor rows = queryExistingNames(title)) {
+                if (rows == null) throw new IOException("Cannot list download directory");
+                String prefix = normalized(title);
+                while (rows.moveToNext()) {
+                    String name = normalized(rows.getString(0));
+                    int dot = name.lastIndexOf('.');
+                    if (dot > 0 && name.startsWith(prefix)) used.add(name.substring(0, dot));
+                }
+            }
+            stem = unusedName(title, used);
         }
-        if (created == null) throw new IOException("Could not create " + name);
-        try {
-            try (OutputStream out = resolver.openOutputStream(created, "w")) {
-                if (out == null) throw new IOException("Could not open " + name);
-                byte[] buffer = new byte[BUFFER_SIZE];
-                int len;
-                while ((len = source.read(buffer)) != -1) out.write(buffer, 0, len);
+
+        private Cursor queryExistingNames(String title) throws IOException {
+            if (parent != null) {
+                return resolver.query(childrenOf(parent), new String[]{Document.COLUMN_DISPLAY_NAME}, null, null, null);
             }
-            if (tree == null) {
-                ContentValues done = new ContentValues();
-                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                if (resolver.update(created, done, null, null) != 1) throw new IOException("Could not publish " + name);
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) throw new IOException("Choose a download folder");
+            return resolver.query(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                    new String[]{MediaStore.MediaColumns.DISPLAY_NAME},
+                    MediaStore.MediaColumns.RELATIVE_PATH + "=? AND " + MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?",
+                    new String[]{relativePath, title + "%"}, null);
+        }
+
+        private Uri childrenOf(Uri dir) {
+            return DocumentsContract.buildChildDocumentsUriUsingTree(dir, DocumentsContract.getDocumentId(dir));
+        }
+
+        private Uri songDirectory(Uri dir, String title) throws IOException {
+            String[] columns = {Document.COLUMN_DISPLAY_NAME, Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE};
+            Set<String> occupied = new HashSet<>();
+            try (Cursor rows = resolver.query(childrenOf(dir), columns, null, null, null)) {
+                if (rows == null) throw new IOException("Cannot list download directory");
+                while (rows.moveToNext()) {
+                    String name = normalized(rows.getString(0));
+                    if (Document.MIME_TYPE_DIR.equals(rows.getString(2)) && name.equals(normalized(title))) {
+                        return DocumentsContract.buildDocumentUriUsingTree(dir, rows.getString(1));
+                    }
+                    occupied.add(name);
+                }
             }
+            Uri created = DocumentsContract.createDocument(resolver, dir, Document.MIME_TYPE_DIR, unusedName(title, occupied));
+            if (created == null) throw new IOException("Cannot create song directory");
             return created;
-        } catch (Exception error) {
-            try {
-                if (tree == null) resolver.delete(created, null, null);
-                else DocumentsContract.deleteDocument(resolver, created);
-            } catch (Exception cleanupError) {
-                error.addSuppressed(cleanupError);
+        }
+
+        Uri save(String name, InputStream source) throws IOException {
+            checkDownload();
+            Uri created;
+            if (parent != null) {
+                created = DocumentsContract.createDocument(resolver, parent, guessMime(name), name);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, guessMime(name));
+                values.put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath);
+                values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                created = resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
+            } else {
+                throw new IOException("Choose a download folder");
             }
-            throw error;
+            if (created == null) throw new IOException("Could not create " + name);
+            try {
+                try (OutputStream out = resolver.openOutputStream(created, "w")) {
+                    if (out == null) throw new IOException("Could not open " + name);
+                    byte[] buffer = new byte[BUFFER_SIZE];
+                    int len;
+                    while ((len = source.read(buffer)) != -1) {
+                        checkDownload();
+                        out.write(buffer, 0, len);
+                    }
+                }
+                checkDownload();
+                if (parent == null) {
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    if (resolver.update(created, done, null, null) != 1) throw new IOException("Could not publish " + name);
+                }
+                return created;
+            } catch (Exception error) {
+                try {
+                    if (parent == null) resolver.delete(created, null, null);
+                    else DocumentsContract.deleteDocument(resolver, created);
+                } catch (Exception cleanupError) {
+                    error.addSuppressed(cleanupError);
+                }
+                throw error;
+            }
         }
     }
 
-    // ---------------------------------------------------------------- 事件
+    private static String normalized(String value) {
+        return Normalizer.normalize(value, Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
+    }
+
+    private static String unusedName(String title, Set<String> occupied) {
+        String name = title;
+        for (int n = 1; occupied.contains(normalized(name)); n++) name = title + " (" + n + ")";
+        return name;
+    }
 
     private void notifyProgress(String id, int percent) {
-        try {
-            JSObject data = new JSObject();
-            data.put("id", id);
-            data.put("percent", percent);
-            notifyListeners("downloadProgress", data, true);
-        } catch (Throwable ignored) { }
-    }
-
-    private void notifyNext() {
-        try {
-            notifyListeners("downloadNext", new JSObject(), true);
-        } catch (Throwable ignored) { }
+        JSObject data = new JSObject();
+        data.put("id", id);
+        data.put("percent", percent);
+        notifyListeners("downloadProgress", data);
     }
 
     private void notifyError(String code) {
-        try {
-            JSObject data = new JSObject();
-            data.put("code", code);
-            notifyListeners("downloadError", data, true);
-        } catch (Throwable ignored) { }
+        JSObject data = new JSObject();
+        data.put("code", code);
+        notifyListeners("downloadError", data);
     }
 
-    // ---------------------------------------------------------------- 工具
-
-    private String joinArtists(PluginCall call) {
-        try {
-            Object raw = call.getArray("artists") != null ? call.getArray("artists").toList() : null;
-            if (raw instanceof java.util.List) {
-                StringBuilder sb = new StringBuilder();
-                for (Object one : (java.util.List<?>) raw) {
-                    if (one == null) continue;
-                    String value = String.valueOf(one).trim();
-                    if (value.isEmpty()) continue;
-                    if (sb.length() > 0) sb.append('/');
-                    sb.append(value);
-                }
-                return sb.toString();
-            }
-        } catch (Throwable ignored) { }
-        return call.getString("artists", "");
-    }
-
-    /** 前端传的 lyrics 是 { lrc, tlyric, romalrc } 结构，优先取 lrc。 */
-    private String extractLyric(PluginCall call) {
-        try {
-            JSObject lyrics = call.getObject("lyrics");
-            if (lyrics != null) {
-                String lrc = lyrics.getString("lrc");
-                if (lrc != null && !lrc.isEmpty()) return lrc;
-            }
-        } catch (Throwable ignored) { }
-        return null;
-    }
-
-    private byte[] fetchBytes(String urlString) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(urlString).openConnection();
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(15000);
-            conn.setInstanceFollowRedirects(true);
-            conn.connect();
-            if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) return null;
-            try (InputStream in = conn.getInputStream();
-                 ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-                byte[] buffer = new byte[16 * 1024];
-                int len;
-                while ((len = in.read(buffer)) > 0) bos.write(buffer, 0, len);
-                return bos.toByteArray();
-            }
-        } catch (Throwable ignored) {
-            return null;
-        } finally {
-            if (conn != null) { try { conn.disconnect(); } catch (Throwable ignored) { } }
+    private String joinArtists(JSObject options) {
+        org.json.JSONArray artists = options.optJSONArray("artists");
+        if (artists == null) return options.getString("artists", "");
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < artists.length(); i++) {
+            String name = artists.optString(i, "").trim();
+            if (name.isEmpty()) continue;
+            if (result.length() > 0) result.append(" / ");
+            result.append(name);
         }
+        return result.toString();
     }
 
     private String normalizeExt(String type) {
-        if (type == null) return "mp3";
         String ext = type.toLowerCase(Locale.ROOT).trim();
         if (ext.startsWith(".")) ext = ext.substring(1);
-        if (ext.isEmpty()) return "mp3";
-        // 只保留字母数字，避免拼出非法文件名
-        StringBuilder sb = new StringBuilder();
-        for (char c : ext.toCharArray()) if (Character.isLetterOrDigit(c)) sb.append(c);
-        return sb.length() == 0 ? "mp3" : sb.toString();
+        return ext.matches("[a-z0-9]{1,8}") ? ext : "mp3";
     }
 
     private String sanitizeFileName(String name) {
-        if (name == null || name.trim().isEmpty()) return "未知歌曲";
-        String cleaned = name.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
-        if (cleaned.length() > 80) cleaned = cleaned.substring(0, 80);
+        String cleaned = name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+        // 给扩展名和重名后缀留空间，避免在 UTF-8 字符中间截断。
+        byte[] bytes = cleaned.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > 224) {
+            int end = 224;
+            while ((bytes[end] & 0xc0) == 0x80) end--;
+            cleaned = new String(bytes, 0, end, StandardCharsets.UTF_8);
+        }
+        cleaned = cleaned.replaceAll("^[. ]+|[. ]+$", "");
         return cleaned.isEmpty() ? "未知歌曲" : cleaned;
     }
 
@@ -421,205 +421,5 @@ public class MusicDownloadPlugin extends Plugin {
         // "xxx.lrc.txt"（实测）。
         if (lower.endsWith(".lrc")) return "application/lrc";
         return "application/octet-stream";
-    }
-
-    // ---------------------------------------------------------------- ID3v2.3 写入
-
-    /**
-     * 给 MP3 写入 ID3v2.3 标签（标题/歌手/专辑 + 内嵌封面）。
-     *
-     * 自己实现而不是引依赖：本工程不跑 cap sync，加 jaudiotagger 要走 Gradle 联网。
-     * 只处理最常见的 v2.3 帧，写失败也不影响音频本身（调用处已 try/catch）。
-     */
-    private void writeId3v23(File mp3, String title, String artist, String album, byte[] cover) throws Exception {
-        ByteArrayOutputStream frames = new ByteArrayOutputStream();
-
-        if (title != null && !title.isEmpty()) frames.write(textFrame("TIT2", title));
-        if (artist != null && !artist.isEmpty()) frames.write(textFrame("TPE1", artist));
-        if (album != null && !album.isEmpty()) frames.write(textFrame("TALB", album));
-
-        if (cover != null && cover.length > 0) {
-            ByteArrayOutputStream pic = new ByteArrayOutputStream();
-            pic.write(new byte[] { 0 });                       // 文本编码 ISO-8859-1
-            pic.write("image/jpeg".getBytes("ISO-8859-1"));    // MIME
-            pic.write(new byte[] { 0 });                       // 结束符
-            pic.write(new byte[] { 3 });                       // 图片类型：封面
-            pic.write(new byte[] { 0 });                       // 描述（空 + 结束符）
-            pic.write(cover);
-            frames.write(frame("APIC", pic.toByteArray()));
-        }
-
-        byte[] framesBytes = frames.toByteArray();
-        int tagSize = framesBytes.length;
-
-        ByteArrayOutputStream tag = new ByteArrayOutputStream();
-        tag.write("ID3".getBytes("ISO-8859-1"));
-        tag.write(new byte[] { 3, 0 });                        // v2.3.0
-        tag.write(new byte[] { 0 });                           // flags
-        tag.write(synchsafe(tagSize));
-        tag.write(framesBytes);
-
-        // 保留原音频数据，把新标签写在最前面（丢弃旧的 ID3v2 头）
-        byte[] existing = readAll(mp3);
-        int audioOffset = 0;
-        if (existing.length > 10
-                && existing[0] == 'I' && existing[1] == 'D' && existing[2] == '3') {
-            int size = ((existing[6] & 0x7F) << 21) | ((existing[7] & 0x7F) << 14)
-                    | ((existing[8] & 0x7F) << 7) | (existing[9] & 0x7F);
-            audioOffset = 10 + size;
-            if (audioOffset > existing.length) audioOffset = 0;
-        }
-
-        try (FileOutputStream out = new FileOutputStream(mp3)) {
-            out.write(tag.toByteArray());
-            out.write(existing, audioOffset, existing.length - audioOffset);
-        }
-    }
-
-    private byte[] textFrame(String id, String value) throws Exception {
-        byte[] utf16 = value.getBytes("UTF-16");       // 自带 BOM
-        byte[] payload = new byte[1 + utf16.length];
-        payload[0] = 1;                                // 文本编码：UTF-16（带 BOM）
-        System.arraycopy(utf16, 0, payload, 1, utf16.length);
-        return frame(id, payload);
-    }
-
-    private byte[] frame(String id, byte[] payload) throws Exception {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write(id.getBytes("ISO-8859-1"));
-        int size = payload.length;
-        out.write((size >> 24) & 0xFF);
-        out.write((size >> 16) & 0xFF);
-        out.write((size >> 8) & 0xFF);
-        out.write(size & 0xFF);
-        out.write(new byte[] { 0, 0 });                // flags
-        out.write(payload);
-        return out.toByteArray();
-    }
-
-    private byte[] synchsafe(int size) {
-        return new byte[] {
-                (byte) ((size >> 21) & 0x7F),
-                (byte) ((size >> 14) & 0x7F),
-                (byte) ((size >> 7) & 0x7F),
-                (byte) (size & 0x7F),
-        };
-    }
-
-    private byte[] readAll(File file) throws Exception {
-        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
-            byte[] data = new byte[(int) raf.length()];
-            raf.readFully(data);
-            return data;
-        }
-    }
-
-    // ---------------------------------------------------------------- FLAC Vorbis Comment
-
-    /**
-     * 给 FLAC 写入 Vorbis Comment（TITLE/ARTIST/ALBUM + 内嵌封面 METADATA_BLOCK_PICTURE）。
-     *
-     * FLAC 的结构是：4 字节 "fLaC" + 若干 metadata block + 音频帧。
-     * 第一个 block 必须是 STREAMINFO（type 0）。这里保留 STREAMINFO，
-     * 在它之后插入一个 VORBIS_COMMENT（type 4）块，并正确设置
-     * "是否最后一个 block" 标志位，音频数据原样接在后面 —— 不解码、不重编码。
-     */
-    private void writeFlacVorbisComment(File flac, String title, String artist, String album, byte[] cover) throws Exception {
-        byte[] data = readAll(flac);
-        if (data.length < 8) return;
-        if (!(data[0] == 'f' && data[1] == 'L' && data[2] == 'a' && data[3] == 'C')) return;
-
-        // 找到音频数据起点，并清掉原有的 comment / picture 块（保留 STREAMINFO 等）
-        ByteArrayOutputStream keptBlocks = new ByteArrayOutputStream();
-        int offset = 4;
-        int audioOffset = data.length;
-        while (offset + 4 <= data.length) {
-            int header = data[offset] & 0xFF;
-            boolean last = (header & 0x80) != 0;
-            int type = header & 0x7F;
-            int length = ((data[offset + 1] & 0xFF) << 16)
-                    | ((data[offset + 2] & 0xFF) << 8)
-                    | (data[offset + 3] & 0xFF);
-            int blockEnd = offset + 4 + length;
-            if (blockEnd > data.length) { audioOffset = data.length; break; }
-
-            if (type != 4 && type != 6) {
-                // 保留该块，但先清掉 last 标志（后面还要插 comment）
-                byte[] block = new byte[4 + length];
-                System.arraycopy(data, offset, block, 0, block.length);
-                block[0] = (byte) type;
-                keptBlocks.write(block);
-            }
-            offset = blockEnd;
-            if (last) { audioOffset = blockEnd; break; }
-        }
-
-        // 构造 Vorbis Comment 载荷
-        ByteArrayOutputStream payload = new ByteArrayOutputStream();
-        byte[] vendor = "Hydrogen".getBytes("UTF-8");
-        writeLeInt(payload, vendor.length);
-        payload.write(vendor);
-        java.util.List<String> comments = new java.util.ArrayList<>();
-        if (title != null && !title.isEmpty()) comments.add("TITLE=" + title);
-        if (artist != null && !artist.isEmpty()) comments.add("ARTIST=" + artist);
-        if (album != null && !album.isEmpty()) comments.add("ALBUM=" + album);
-        if (cover != null && cover.length > 0) comments.add("METADATA_BLOCK_PICTURE=" + buildFlacPictureBase64(cover));
-        writeLeInt(payload, comments.size());
-        for (String comment : comments) {
-            byte[] bytes = comment.getBytes("UTF-8");
-            writeLeInt(payload, bytes.length);
-            payload.write(bytes);
-        }
-        byte[] commentBody = payload.toByteArray();
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write("fLaC".getBytes("ISO-8859-1"));
-        byte[] kept = keptBlocks.toByteArray();
-        if (kept.length > 0) out.write(kept, 0, kept.length);
-
-        // Vorbis comment 块；若后面没有别的内容，它就是最后一个块
-        out.write(0x80 | 4);                       // last=1, type=4
-        out.write((commentBody.length >> 16) & 0xFF);
-        out.write((commentBody.length >> 8) & 0xFF);
-        out.write(commentBody.length & 0xFF);
-        out.write(commentBody);
-
-        // 音频帧原样接上
-        out.write(data, audioOffset, data.length - audioOffset);
-
-        try (FileOutputStream fos = new FileOutputStream(flac)) {
-            fos.write(out.toByteArray());
-        }
-    }
-
-    /** FLAC 的 METADATA_BLOCK_PICTURE：32 位大端字段 + 图片数据，再整体 base64。 */
-    private String buildFlacPictureBase64(byte[] cover) throws Exception {
-        ByteArrayOutputStream pic = new ByteArrayOutputStream();
-        writeBeInt(pic, 3);                        // 图片类型：封面
-        byte[] mime = "image/jpeg".getBytes("ISO-8859-1");
-        writeBeInt(pic, mime.length);
-        pic.write(mime);
-        writeBeInt(pic, 0);                        // 描述长度 0
-        writeBeInt(pic, 0);                        // 宽（未知）
-        writeBeInt(pic, 0);                        // 高
-        writeBeInt(pic, 0);                        // 色深
-        writeBeInt(pic, 0);                        // 索引色数
-        writeBeInt(pic, cover.length);
-        pic.write(cover);
-        return Base64.encodeToString(pic.toByteArray(), Base64.NO_WRAP);
-    }
-
-    private void writeLeInt(ByteArrayOutputStream out, int value) {
-        out.write(value & 0xFF);
-        out.write((value >> 8) & 0xFF);
-        out.write((value >> 16) & 0xFF);
-        out.write((value >> 24) & 0xFF);
-    }
-
-    private void writeBeInt(ByteArrayOutputStream out, int value) {
-        out.write((value >> 24) & 0xFF);
-        out.write((value >> 16) & 0xFF);
-        out.write((value >> 8) & 0xFF);
-        out.write(value & 0xFF);
     }
 }

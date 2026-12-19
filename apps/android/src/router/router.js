@@ -1,11 +1,11 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
-import { isLogin } from '../utils/authority'
-import { noticeOpen } from '../utils/dialog'
-import { ensureDeferredAppInit } from '../utils/initApp'
-import { runIdleTask } from '../utils/player/idleTask'
-import { useUserStore } from '../store/userStore'
-import { useLocalStore } from '../store/localStore'
-import { useOtherStore } from '../store/otherStore'
+import { isLogin } from '@shared/utils/authority'
+import { noticeOpen } from '@shared/utils/dialog'
+import { ensureDeferredAppInit } from '@shared/utils/initApp'
+import { runIdleTask } from '@shared/utils/player/idleTask'
+import { useUserStore } from '@shared/store/userStore'
+import { useLocalStore } from '@shared/store/localStore'
+import { useOtherStore } from '@shared/store/otherStore'
 
 function createRouteLoader(loader) {
     let promise = null
@@ -21,19 +21,19 @@ function createRouteLoader(loader) {
 }
 
 // 路由组件保持懒加载，同时支持首屏后空闲预热
-const HomePage = createRouteLoader(() => import('../views/HomePage.vue'))
-const CloudDisk = createRouteLoader(() => import('../views/CloudDisk.vue'))
-const PersonalFMPage = createRouteLoader(() => import('../views/PersonalFMPage.vue'))
+const HomePage = createRouteLoader(() => import('@shared/views/HomePage.vue'))
+const CloudDisk = createRouteLoader(() => import('@shared/views/CloudDisk.vue'))
+const PersonalFMPage = createRouteLoader(() => import('@shared/views/PersonalFMPage.vue'))
 const LoginPage = createRouteLoader(() => import('../views/LoginPage.vue'))
 const LoginContent = createRouteLoader(() => import('../components/LoginContent.vue'))
 const MyMusic = createRouteLoader(() => import('../views/MyMusic.vue'))
-const SirenPage = createRouteLoader(() => import('../views/SirenPage.vue'))
-const LibraryDetail = createRouteLoader(() => import('../components/LibraryDetail.vue'))
+const SirenPage = createRouteLoader(() => import('@shared/views/SirenPage.vue'))
+const LibraryDetail = createRouteLoader(() => import('@shared/components/LibraryDetail.vue'))
 const RecommendSongs = createRouteLoader(() => import('../components/RecommendSongs.vue'))
 const LocalMusicDetail = createRouteLoader(() => import('../components/LocalMusicDetail.vue'))
-const SearchResult = createRouteLoader(() => import('../views/SearchResult.vue'))
+const SearchResult = createRouteLoader(() => import('@shared/views/SearchResult.vue'))
 const Settings = createRouteLoader(() => import('../views/Settings.vue'))
-const RadioDetail = createRouteLoader(() => import('../components/RadioDetail.vue'))
+const RadioDetail = createRouteLoader(() => import('@shared/components/RadioDetail.vue'))
 
 const userStore = useUserStore()
 const localStore = useLocalStore()
@@ -212,7 +212,8 @@ const routes = [
         name: 'search',
         component: SearchResult,
         beforeEnter: (to, from, next) => {
-            otherStore.getSearchInfo(to.query.keywords)
+            // 返回相同搜索时仅重试失败的分类，保留现有列表和滚动位置。
+            void otherStore.getSearchInfo(to.query.keywords, true)
             next()
         }
     },

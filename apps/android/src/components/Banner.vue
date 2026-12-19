@@ -1,7 +1,7 @@
 <script setup>
   import { ref, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
-  import { getBanner } from '../api/other';
-  import { prefetchBreakingNewsDetails } from '../utils/breakingNewsDetail'
+  import { getBanner } from '@shared/api/other';
+  import { prefetchBreakingNewsDetails } from '@shared/utils/breakingNewsDetail'
   const bannerSessionCache = new Map()
   const emit = defineEmits(['open-breaking-news'])
   const timer1 = ref(null)
@@ -22,11 +22,17 @@
           prefetchBreakingNewsDetails(bannerList.value, { immediateFirst: true })
           return
       }
-      const bannerData = await getBanner(type)
-      const banners = Array.isArray(bannerData?.banners) ? bannerData.banners : [{}]
-      bannerSessionCache.set(type, banners)
-      bannerList.value = banners
-      prefetchBreakingNewsDetails(banners, { immediateFirst: true })
+      try {
+          const bannerData = await getBanner(type)
+          const banners = Array.isArray(bannerData?.banners) && bannerData.banners.length > 0 ? bannerData.banners : [{}]
+          if (Array.isArray(bannerData?.banners) && bannerData.banners.length > 0) {
+              bannerSessionCache.set(type, banners)
+          }
+          bannerList.value = banners
+          prefetchBreakingNewsDetails(banners, { immediateFirst: true })
+      } catch (err) {
+          console.warn('获取轮播图失败:', err)
+      }
   }
 
   onActivated(async () => {

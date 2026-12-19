@@ -1,13 +1,13 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { useListenTogetherStore } from '../store/listenTogetherStore'
-import { usePlayerStore } from '../store/playerStore'
-import { useUserStore } from '../store/userStore'
-import ListenTogetherFriends from './ListenTogetherFriends.vue'
+import { useListenTogetherStore } from '@shared/store/listenTogetherStore'
+import { usePlayerStore } from '@shared/store/playerStore'
+import { useUserStore } from '@shared/store/userStore'
+import ListenTogetherFriends from '@shared/components/ListenTogetherFriends.vue'
 import { useIsMobile } from '../composables/useIsMobile'
 
-defineProps({ active: Boolean })
+const props = defineProps({ active: Boolean })
 
 const together = useListenTogetherStore()
 const player = usePlayerStore()
@@ -29,11 +29,26 @@ const connectionLabel = computed(() => {
     return together.state.roomId ? '已同步' : '未连接'
 })
 
-const clockTimer = setInterval(() => {
+const updateElapsed = () => {
     elapsed.value = together.state.connectedAt
         ? Math.max(0, Math.floor((Date.now() - together.state.connectedAt) / 1000))
         : 0
-}, 1000)
+}
+let clockTimer = null
+watch(
+    [() => props.active, () => together.state.roomId],
+    ([active, roomId]) => {
+        if (clockTimer) clearInterval(clockTimer)
+        clockTimer = null
+        if (!active || !roomId) {
+            elapsed.value = 0
+            return
+        }
+        updateElapsed()
+        clockTimer = setInterval(updateElapsed, 1000)
+    },
+    { immediate: true },
+)
 
 onBeforeUnmount(() => clearInterval(clockTimer))
 

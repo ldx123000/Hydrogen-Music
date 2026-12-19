@@ -2,13 +2,12 @@ package com.hydrogen.music;
 
 import android.app.Activity;
 import android.content.ContentResolver;
+import android.content.res.AssetFileDescriptor;
 import android.content.ContentUris;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.UriPermission;
 import android.database.Cursor;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
@@ -16,6 +15,7 @@ import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.DocumentsContract.Document;
 import android.util.AtomicFile;
+import android.util.LruCache;
 import android.util.Base64;
 
 import com.getcapacitor.JSArray;
@@ -33,7 +33,12 @@ import java.io.FileInputStream;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.ArrayDeque;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.charset.Charset;
+import java.nio.charset.CharacterCodingException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ConcurrentHashMap;
 import android.util.Log;
 import android.provider.MediaStore;
@@ -52,9 +57,7 @@ import java.util.UUID;
  *      URI 还必须持久化（takePersistableUriPermission）才能跨重启使用。
  *   2) 标题/歌手/专辑/内嵌封面/时长要用 MediaMetadataRetriever 读，WebView 里没有这些能力。
  *
- * 刻意**不引入 androidx.documentfile**：本工程不跑 cap sync，新增依赖要走 Gradle 联网
- * 拉取，容易在离线环境构建失败。这里用系统自带的 DocumentsContract 直接递归，
- * 只依赖 Android framework 本身。
+ * 使用系统自带的 DocumentsContract 直接遍历目录。
  *
  * 返回的数据结构与桌面端 dirTree.js 保持一致（folder / music 节点），
  * 这样前端 locaMusic.js 的解析、分类、文件夹索引都能直接复用，不必为安卓另写一套。
@@ -67,6 +70,30 @@ import java.util.UUID;
  */
 @CapacitorPlugin(name = "LocalMusic")
 public class LocalMusicPlugin extends Plugin {
+
+    // 同一首的封面、歌词和标签分块复用工作线程。扫描独立执行，避免大目录阻塞播放。
+    private final ExecutorService assets = Executors.newFixedThreadPool(2);
+    private final LruCache<Uri, ScannedSong> songCache = new LruCache<>(5000);
+
+    private static final class ScannedSong {
+        final long modified;
+        final long size;
+        final String name;
+        final JSObject node;
+
+        ScannedSong(long modified, long size, String name, JSObject node) {
+            this.modified = modified;
+            this.size = size;
+            this.name = name;
+            this.node = node;
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        assets.shutdownNow();
+        super.handleOnDestroy();
+    }
 
     private static final String PREFS = "hydrogen_local_music";
     private static final String KEY_TREE_URI = "tree_uri";
@@ -132,8 +159,13 @@ public class LocalMusicPlugin extends Plugin {
         }
 
         boolean download = "download".equals(call.getString("type"));
-        int flags = result.getData().getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | (download ? Intent.FLAG_GRANT_WRITE_URI_PERMISSION : 0));
+        int flags = download
+                ? Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                : Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        if ((result.getData().getFlags() & flags) != flags) {
+            call.reject("folder-unavailable");
+            return;
+        }
         String name;
         try {
             getContext().getContentResolver().takePersistableUriPermission(treeUri, flags);
@@ -207,23 +239,15 @@ public class LocalMusicPlugin extends Plugin {
             call.resolve(empty);
             return;
         }
-        new Thread(() -> {
+        assets.execute(() -> {
             MediaMetadataRetriever mmr = new MediaMetadataRetriever();
             final Uri mediaUri = Uri.parse(raw);
             String dataUrl = null;
             try {
                 mmr.setDataSource(getContext(), mediaUri);
                 byte[] pic = mmr.getEmbeddedPicture();
-                if (pic != null && pic.length > 0) {
-                    Bitmap bmp = BitmapFactory.decodeByteArray(pic, 0, pic.length);
-                    if (bmp != null) {
-                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                        bmp.compress(Bitmap.CompressFormat.JPEG, 85, bos);
-                        bmp.recycle();
-                        dataUrl = "data:image/jpeg;base64," + Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
-                    }
-                }
-            } catch (RuntimeException error) {
+                if (pic != null && pic.length > 0) dataUrl = CoverArt.dataUrl(pic);
+            } catch (RuntimeException | IOException error) {
                 Log.d("LocalMusic", "Could not read embedded cover", error);
             } finally {
                 try { mmr.release(); } catch (Exception ignored) { }
@@ -236,94 +260,60 @@ public class LocalMusicPlugin extends Plugin {
             } catch (Exception error) {
                 call.reject("cover-read-failed", error);
             }
-        }).start();
+        });
     }
 
-    /**
-     * 读取本地歌词，按优先级：
-     *   1) 内嵌歌词（ID3 USLT / Vorbis LYRICS / MP4 ©lyr）—— 直接扫文件字节找同步歌词文本
-     *   2) 同名 .lrc 侧车文件（音频所在目录里 "歌名.lrc"）
-     * 都找不到返回空，前端会显示"暂无歌词"。
-     *
-     * 说明：MediaMetadataRetriever 没有公开的歌词字段，所以这里自己从字节里提取；
-     * 提取不到再退回侧车文件，属于"有就分，没有就不显示"的约定。
-     */
+    /** 只读同目录歌词。内嵌歌词由共享解析器按需读取标签区间。 */
     @PluginMethod
     public void getMusicLyric(PluginCall call) {
-        final String raw = call.getString("uri", null);
-        if (raw == null || raw.isEmpty()) {
-            JSObject empty = new JSObject();
-            empty.put("lyric", "");
-            call.resolve(empty);
+        Uri uri = Uri.parse(call.getString("uri", ""));
+        assets.execute(() -> {
+            try {
+                String lyric = readSidecarLyric(uri);
+                JSObject result = new JSObject();
+                result.put("lyric", lyric == null ? "" : lyric);
+                call.resolve(result);
+            } catch (Exception error) {
+                call.reject("lyric-read-failed", error);
+            }
+        });
+    }
+
+    /** 一次最多返回 256 KiB。跳过音频和大图片时只移动文件位置，不通过 JS 传输整首歌曲。 */
+    @PluginMethod
+    public void readTagChunk(PluginCall call) {
+        Uri uri = Uri.parse(call.getString("uri", ""));
+        long offset = call.getData().optLong("offset", 0);
+        int length = call.getInt("length", 0);
+        if (!"content".equals(uri.getScheme()) || offset < 0 || length < 1 || length > 256 * 1024) {
+            call.reject("invalid-tag-range");
             return;
         }
-        new Thread(() -> {
-            JSObject ret = new JSObject();
-            ret.put("lyric", "");
-            try {
-                Uri uri = Uri.parse(raw);
-                String embedded = readEmbeddedLyric(uri);
-                if (embedded != null && !embedded.isEmpty()) {
-                    ret.put("lyric", embedded);
-                    ret.put("source", "embedded");
-                    call.resolve(ret);
-                    return;
+        assets.execute(() -> {
+            ContentResolver resolver = getContext().getContentResolver();
+            try (AssetFileDescriptor asset = resolver.openAssetFileDescriptor(uri, "r")) {
+                if (asset == null || asset.getLength() < 0) throw new IOException("Missing audio file length");
+                long size = asset.getLength();
+                if (offset >= size) throw new IOException("Read past audio file end");
+                byte[] bytes = new byte[(int) Math.min(length, size - offset)];
+                ByteBuffer buffer = ByteBuffer.wrap(bytes);
+                try (FileInputStream input = asset.createInputStream()) {
+                    while (buffer.hasRemaining()) {
+                        long position = asset.getStartOffset() + offset + buffer.position();
+                        if (input.getChannel().read(buffer, position) <= 0) throw new IOException("Incomplete audio tag");
+                    }
                 }
-                String sidecar = readSidecarLyric(uri);
-                if (sidecar != null && !sidecar.isEmpty()) {
-                    ret.put("lyric", sidecar);
-                    ret.put("source", "sidecar");
-                    call.resolve(ret);
-                    return;
+                JSObject result = new JSObject();
+                if (offset == 0) {
+                    result.put("size", size);
+                    result.put("name", MusicDocuments.displayName(resolver, uri));
                 }
-                call.resolve(ret);
-            } catch (Throwable ignored) {
-                call.resolve(ret);
+                result.put("data", Base64.encodeToString(bytes, Base64.NO_WRAP));
+                call.resolve(result);
+            } catch (Exception error) {
+                call.reject("tag-read-failed", error);
             }
-        }).start();
-    }
-
-    /** 从音频文件字节里找内嵌歌词（尽量少读：先看前 256KB，再补尾部）。 */
-    private String readEmbeddedLyric(Uri uri) {
-        try {
-            android.content.ContentResolver resolver = getContext().getContentResolver();
-            try (InputStream in = resolver.openInputStream(uri)) {
-                if (in == null) return null;
-                byte[] head = new byte[256 * 1024];
-                int read = 0;
-                while (read < head.length) {
-                    int n = in.read(head, read, head.length - read);
-                    if (n <= 0) break;
-                    read += n;
-                }
-                String text = new String(head, 0, read, "ISO-8859-1");
-                // ID3v2 的 USLT 帧 / Vorbis 的 LYRICS 字段 / MP4 的 ©lyr
-                String[] markers = { "USLT", "LYRICS=", "UNSYNCEDLYRICS", "\u00a9lyr" };
-                for (String marker : markers) {
-                    int idx = text.indexOf(marker);
-                    if (idx < 0) continue;
-                    String candidate = extractLyricText(text.substring(idx, Math.min(text.length(), idx + 20000)));
-                    if (candidate != null && candidate.contains("[")) return candidate;
-                }
-            }
-        } catch (Throwable ignored) { }
-        return null;
-    }
-
-    /** 从帧数据里截出可用的 LRC 文本（出现 [mm:ss 之后的部分）。 */
-    private String extractLyricText(String chunk) {
-        int start = chunk.indexOf('[');
-        if (start < 0) return null;
-        StringBuilder sb = new StringBuilder();
-        for (int i = start; i < chunk.length(); i++) {
-            char c = chunk.charAt(i);
-            if (c == 0) break;
-            // 过滤控制字符，保留换行
-            if (c == '\n' || c == '\r' || (c >= 32 && c != 127)) sb.append(c);
-            if (sb.length() > 12000) break;
-        }
-        String result = sb.toString().trim();
-        return result.isEmpty() ? null : result;
+        });
     }
 
     private String readSidecarCover(Uri audio) throws IOException {
@@ -344,11 +334,7 @@ public class LocalMusicPlugin extends Plugin {
             if (sibling == null) return null;
             data = readBytesFromUri(sibling);
         }
-        BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inJustDecodeBounds = true;
-        BitmapFactory.decodeByteArray(data, 0, data.length, options);
-        if (options.outMimeType == null) return null;
-        return "data:" + options.outMimeType + ";base64," + Base64.encodeToString(data, Base64.NO_WRAP);
+        return CoverArt.dataUrl(data);
     }
 
     // Earlier APKs stored <relative path>/<stem>.jpg on primary storage, without a document key.
@@ -385,13 +371,25 @@ public class LocalMusicPlugin extends Plugin {
         }
         if (saved != null) {
             try {
-                return new String(readBytesFromUri(Uri.parse(saved)), StandardCharsets.UTF_8);
+                return readLyricText(Uri.parse(saved));
             } catch (java.io.FileNotFoundException | SecurityException error) {
                 Log.d("LocalMusic", "Saved lyric URI is no longer accessible", error);
             }
         }
-        Uri sibling = findSidecar(audio, ".lrc");
-        return sibling == null ? null : new String(readBytesFromUri(sibling), StandardCharsets.UTF_8);
+        Uri sibling = findSidecar(audio, ".lrc", ".txt");
+        return sibling == null ? null : readLyricText(sibling);
+    }
+
+    private String readLyricText(Uri uri) throws IOException {
+        byte[] bytes = readBytesFromUri(uri);
+        if (bytes.length >= 2 && ((bytes[0] == -1 && bytes[1] == -2) || (bytes[0] == -2 && bytes[1] == -1))) {
+            return new String(bytes, StandardCharsets.UTF_16);
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException error) {
+            return new String(bytes, Charset.forName("GB18030"));
+        }
     }
 
     private byte[] readBytesFromUri(Uri uri) throws IOException {
@@ -405,7 +403,10 @@ public class LocalMusicPlugin extends Plugin {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buffer = new byte[16 * 1024];
         int len;
-        while ((len = in.read(buffer)) != -1) out.write(buffer, 0, len);
+        while ((len = in.read(buffer)) != -1) {
+            if (out.size() + len > 16 * 1024 * 1024) throw new IOException("Attachment too large");
+            out.write(buffer, 0, len);
+        }
         return out.toByteArray();
     }
 
@@ -468,51 +469,6 @@ public class LocalMusicPlugin extends Plugin {
             if (containsAudio) return found;
         }
         return null;
-    }
-
-    /**
-     * 把本地音频读成 base64 交给前端。
-     *
-     * 为什么需要：安卓上媒体是 content:// URI，WebView 里的 &lt;audio&gt;/Howler 读不了它，
-     * 于是本地歌曲点了不出声。曾尝试用 WebViewClient.shouldInterceptRequest 做 HTTP 代理，
-     * 实测**根本不被调用**（媒体请求会绕过 WebViewClient），所以改成这条确定可行的路：
-     * 原生读出字节 → 前端转成 blob URL → 交给播放器（blob 支持 Range，能拖动进度）。
-     */
-    @PluginMethod
-    public void readAudioBase64(PluginCall call) {
-        final String raw = call.getString("uri", null);
-        if (raw == null || raw.isEmpty()) {
-            call.reject("no-uri");
-            return;
-        }
-        new Thread(() -> {
-            InputStream in = null;
-            try {
-                Uri uri = Uri.parse(raw);
-                android.content.ContentResolver resolver = getContext().getContentResolver();
-                in = resolver.openInputStream(uri);
-                if (in == null) { call.reject("cannot-open"); return; }
-
-                ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                byte[] buffer = new byte[64 * 1024];
-                int len;
-                while ((len = in.read(buffer)) > 0) bos.write(buffer, 0, len);
-                byte[] bytes = bos.toByteArray();
-
-                String mime = resolver.getType(uri);
-                if (mime == null || mime.isEmpty()) mime = "audio/mpeg";
-
-                JSObject ret = new JSObject();
-                ret.put("mime", mime);
-                ret.put("size", bytes.length);
-                ret.put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP));
-                call.resolve(ret);
-            } catch (Throwable error) {
-                call.reject("read-failed: " + error.getMessage());
-            } finally {
-                if (in != null) { try { in.close(); } catch (Throwable ignored) { } }
-            }
-        }).start();
     }
 
     private boolean hasPersistedPermission(String uriString) {
@@ -607,6 +563,7 @@ public class LocalMusicPlugin extends Plugin {
                     DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                     DocumentsContract.Document.COLUMN_MIME_TYPE,
                     DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                    Document.COLUMN_SIZE,
             }, null, null, null);
             if (cursor == null) throw new IOException("Unable to list " + parent);
 
@@ -638,7 +595,8 @@ public class LocalMusicPlugin extends Plugin {
                 parents.put(docUri, parent);
                 String key = treeUri.getAuthority() + ":" + docId;
                 if (seen.contains(key) || !scanned.add(key)) continue;
-                JSObject node = buildSafMusicNode(docUri, name, modified);
+                long size = cursor.isNull(4) ? -1 : cursor.getLong(4);
+                JSObject node = buildSafMusicNode(docUri, name, modified, size);
                 if (node != null) {
                     out.put(node);
                     counter[0]++;
@@ -649,65 +607,12 @@ public class LocalMusicPlugin extends Plugin {
         }
     }
 
-    /** 单个音频 → 与桌面端 dirTree.createMusicFileNode 相同的节点结构。 */
-    private JSObject buildMusicNode(Uri docUri, String fileName, long modified) {
-        String uriString = docUri.toString();
-
-        JSObject node = new JSObject();
-        node.put("id", UUID.randomUUID().toString());
-        node.put("name", fileName);
-        node.put("dirPath", uriString);
-        node.put("modifiedTime", modified);
-
-        String ext = extOf(fileName);
-        String baseName = ext.isEmpty() ? fileName : fileName.substring(0, fileName.length() - ext.length() - 1);
-
-        String title = baseName, artist = "", album = "";
-        long durationMs = 0;
-        String cover = null;
-
-        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
-        try {
-            mmr.setDataSource(getContext(), docUri);
-            String t = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE);
-            String a = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
-            String al = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM);
-            String d = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-            if (t != null && !t.trim().isEmpty()) title = t.trim();
-            if (a != null) artist = a.trim();
-            if (al != null) album = al.trim();
-            if (d != null) {
-                try { durationMs = Long.parseLong(d.trim()); } catch (Throwable ignored) { }
-            }
-
-            // 内嵌封面 → data URL（WebView 读不了 content:// 图片，必须转成内联数据）
-            try {
-                byte[] pic = mmr.getEmbeddedPicture();
-                if (pic != null && pic.length > 0) {
-                    Bitmap bmp = BitmapFactory.decodeByteArray(pic, 0, pic.length);
-                    if (bmp != null) {
-                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                        bmp.compress(Bitmap.CompressFormat.JPEG, 85, bos);
-                        cover = "data:image/jpeg;base64," + Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
-                        bmp.recycle();
-                    }
-                }
-            } catch (Throwable ignored) { }
-        } catch (Throwable ignored) {
-            // 读不出元数据就退化为文件名，与桌面端的降级行为一致
-        } finally {
-            try { mmr.release(); } catch (Throwable ignored) { }
-        }
-
-        return buildNode(uriString, fileName, modified, baseName, title, artist, album, durationMs, ext, cover);
-    }
-
     /** 组装节点（SAF 与 MediaStore 两条扫描路径共用）。 */
     private JSObject buildNode(String uriString, String fileName, long modified, String baseName,
                                String title, String artist, String album, long durationMs,
-                               String ext, String cover) {
+                               String ext, long bitrate, long sampleRate, long bitsPerSample) {
         JSObject node = new JSObject();
-        node.put("id", UUID.randomUUID().toString());
+        node.put("id", UUID.nameUUIDFromBytes(uriString.getBytes(StandardCharsets.UTF_8)).toString());
         node.put("name", fileName);
         node.put("dirPath", uriString);
         node.put("modifiedTime", modified);
@@ -733,14 +638,13 @@ public class LocalMusicPlugin extends Plugin {
         common.put("date", "");
         common.put("genre", "");
         common.put("year", "");
-        if (cover != null) common.put("cover", cover);
 
         JSObject format = new JSObject();
-        format.put("bitrate", 0);
-        format.put("bitsPerSample", 0);
+        format.put("bitrate", bitrate);
+        format.put("bitsPerSample", bitsPerSample);
         format.put("container", ext);
         format.put("duration", durationMs > 0 ? durationMs / 1000.0 : 0);
-        format.put("sampleRate", 0);
+        format.put("sampleRate", sampleRate);
 
         node.put("common", common);
         node.put("format", format);
@@ -761,6 +665,7 @@ public class LocalMusicPlugin extends Plugin {
      * 前端的文件夹分类逻辑不用改。
      */
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
     private JSObject scanViaMediaStore(String type) throws Exception {
         boolean downloaded = "downloaded".equals(type);
         Uri collection = downloaded ? MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -774,7 +679,8 @@ public class LocalMusicPlugin extends Plugin {
                 android.provider.MediaStore.Audio.Media.DURATION,
                 android.provider.MediaStore.Audio.Media.RELATIVE_PATH,
                 android.provider.MediaStore.Audio.Media.DATE_MODIFIED,
-                android.provider.MediaStore.Audio.Media.IS_MUSIC,
+                MediaStore.MediaColumns.SIZE,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ? MediaStore.MediaColumns.BITRATE : MediaStore.Audio.Media.IS_MUSIC,
         };
         // 未选择 SAF 目录时，下载列表只显示公共 Download 下的音频。
         String downloadedDir = android.os.Environment.DIRECTORY_DOWNLOADS;
@@ -810,6 +716,8 @@ public class LocalMusicPlugin extends Plugin {
             int idxDur = cursor.getColumnIndex(android.provider.MediaStore.Audio.Media.DURATION);
             int idxPath = cursor.getColumnIndex(android.provider.MediaStore.Audio.Media.RELATIVE_PATH);
             int idxMod = cursor.getColumnIndex(android.provider.MediaStore.Audio.Media.DATE_MODIFIED);
+            int idxSize = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE);
+            int idxBitrate = cursor.getColumnIndex(MediaStore.MediaColumns.BITRATE);
 
             while (cursor.moveToNext()) {
                 String fileName = idxName >= 0 ? cursor.getString(idxName) : null;
@@ -840,8 +748,10 @@ public class LocalMusicPlugin extends Plugin {
                 // 找到该文件所属目录的子节点数组，必要时逐级创建文件夹节点
                 JSArray bucket = ensureDirChain(relPath, rootChildren, dirNodes, dirChildren);
 
+                long bitrate = idxBitrate >= 0 ? cursor.getLong(idxBitrate) : 0;
+                if (bitrate <= 0 && duration > 0 && idxSize >= 0) bitrate = cursor.getLong(idxSize) * 8000 / duration;
                 JSObject node = buildNode(fileUri.toString(), fileName, modified, baseName,
-                        displayTitle, artist, album, duration, ext, null);
+                        displayTitle, artist, album, duration, ext, bitrate, 0, 0);
                 bucket.put(node);
                 count++;
             }
@@ -899,13 +809,27 @@ public class LocalMusicPlugin extends Plugin {
     }
 
     /** 单个音频 → 与桌面端 dirTree.createMusicFileNode 相同的节点结构（SAF 路径）。 */
-    private JSObject buildSafMusicNode(Uri docUri, String fileName, long modified) {
+    private static long numericMetadata(MediaMetadataRetriever mmr, int key) {
+        String value = mmr.extractMetadata(key);
+        if (value == null) return 0;
+        try {
+            return Math.max(0, Long.parseLong(value.trim()));
+        } catch (NumberFormatException error) {
+            return 0;
+        }
+    }
+
+    private JSObject buildSafMusicNode(Uri docUri, String fileName, long modified, long size) {
+        ScannedSong cached = songCache.get(docUri);
+        if (cached != null && cached.modified == modified && cached.size == size && cached.name.equals(fileName)) {
+            return cached.node;
+        }
         String uriString = docUri.toString();
         String ext = extOf(fileName);
         String baseName = ext.isEmpty() ? fileName : fileName.substring(0, fileName.length() - ext.length() - 1);
 
         String title = baseName, artist = "", album = "";
-        long durationMs = 0;
+        long durationMs = 0, bitrate = 0, sampleRate = 0, bitsPerSample = 0;
 
         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
         try {
@@ -913,21 +837,25 @@ public class LocalMusicPlugin extends Plugin {
             String t = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE);
             String a = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
             String al = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM);
-            String d = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
             if (t != null && !t.trim().isEmpty()) title = t.trim();
             if (a != null) artist = a.trim();
             if (al != null) album = al.trim();
-            if (d != null) {
-                try { durationMs = Long.parseLong(d.trim()); } catch (Throwable ignored) { }
+            durationMs = numericMetadata(mmr, MediaMetadataRetriever.METADATA_KEY_DURATION);
+            bitrate = numericMetadata(mmr, MediaMetadataRetriever.METADATA_KEY_BITRATE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                sampleRate = numericMetadata(mmr, MediaMetadataRetriever.METADATA_KEY_SAMPLERATE);
+                bitsPerSample = numericMetadata(mmr, MediaMetadataRetriever.METADATA_KEY_BITS_PER_SAMPLE);
             }
-
-        } catch (Throwable ignored) {
-            // 读不出元数据就退化为文件名，与桌面端的降级行为一致
+        } catch (RuntimeException error) {
+            // 临时读取失败仍显示文件名，但不缓存，下一次刷新可重试。
+            size = -1;
         } finally {
             try { mmr.release(); } catch (Throwable ignored) { }
         }
 
-        return buildNode(uriString, fileName, modified, baseName, title, artist, album, durationMs, ext, null);
+        JSObject node = buildNode(uriString, fileName, modified, baseName, title, artist, album, durationMs, ext, bitrate, sampleRate, bitsPerSample);
+        if (modified > 0 && size > 0) songCache.put(docUri, new ScannedSong(modified, size, fileName, node));
+        return node;
     }
 
     /** 取 SAF 目录的显示名（用 docId 的路径段，拿不到就退回常见目录名）。 */

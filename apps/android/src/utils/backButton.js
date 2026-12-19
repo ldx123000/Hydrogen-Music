@@ -19,9 +19,9 @@
  * 此时返回键表现为"不响应"，但绝不会误退出。
  */
 import { Capacitor } from '@capacitor/core'
-import { usePlayerStore } from '../store/playerStore'
-import { useOtherStore } from '../store/otherStore'
-import { useListenTogetherStore } from '../store/listenTogetherStore'
+import { usePlayerStore } from '@shared/store/playerStore'
+import { useOtherStore } from '@shared/store/otherStore'
+import { useListenTogetherStore } from '@shared/store/listenTogetherStore'
 
 /**
  * 判定"当前是否处于 App 的根层级"。

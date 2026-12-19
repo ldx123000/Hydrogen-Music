@@ -8,7 +8,7 @@ export const usePlayerStore = defineStore('playerStore', {
             currentMusic: null,//播放列表的索引
             playing: false,//是否正在播放
             progress: 0,//进度条
-            volume: 0.3,//音量
+            volume: globalThis.windowApi?.defaultVolume ?? 0.3,
             // volumeBeforeMuted: 0,//静音前音量
             playMode: 0,//0为顺序播放，1为列表循环，2为单曲循环，3为随机播放
             listInfo: null,

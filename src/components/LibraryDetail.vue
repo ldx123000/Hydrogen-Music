@@ -11,7 +11,7 @@ import { playAll } from '../utils/player/lazy';
 import { scheduleAlbumSublistCacheInvalidation, scheduleArtistSublistCacheInvalidation } from '../utils/cacheInvalidation';
 import { normalizeSongFilterKeyword } from '../utils/songFilter';
 import { createSongSortOptions, createSortedSongEntries } from '../utils/songSort';
-import LibrarySongList from './LibrarySongList.vue';
+import LibrarySongList from '@/components/LibrarySongList.vue';
 import LibraryAlbumList from './LibraryAlbumList.vue';
 import LibraryMVList from '../components/LibraryMVList.vue';
 import SongFilterInput from './SongFilterInput.vue';

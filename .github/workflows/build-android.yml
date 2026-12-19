@@ -22,11 +22,8 @@ on:
     paths:
       - 'apps/android/**'
       - 'package.json'
-      - 'src/assets/**'
-      - 'src/shared/**'
-      - 'src/utils/songLink.js'
-      - 'src/utils/listenTogether.js'
-      - 'src/utils/theme.js'
+      - 'src/**'
+      - '!src/electron/**'
       - 'scripts/patch-ncm-api.cjs'
       - '.github/workflows/build-android.yml'
   workflow_dispatch:

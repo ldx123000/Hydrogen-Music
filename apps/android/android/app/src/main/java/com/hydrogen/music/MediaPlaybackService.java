@@ -3,7 +3,6 @@ package com.hydrogen.music;
 import android.app.Notification;
 import android.app.Service;
 import android.content.Intent;
-import android.os.Build;
 import android.os.IBinder;
 
 /**
@@ -20,14 +19,17 @@ import android.os.IBinder;
 public class MediaPlaybackService extends Service {
 
     /** 由 MediaNotificationPlugin 在每次刷新通知后写入 */
-    static Notification currentNotification;
+    static volatile Notification currentNotification;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         try {
-            if (currentNotification != null) {
-                startForeground(MediaNotificationPlugin.NOTIFICATION_ID, currentNotification);
+            Notification notification = currentNotification;
+            if (notification == null) {
+                stopSelf(startId);
+                return START_NOT_STICKY;
             }
+            startForeground(MediaNotificationPlugin.NOTIFICATION_ID, notification);
         } catch (Throwable error) {
             System.err.println("[MediaPlaybackService] startForeground 失败: " + error.getMessage());
         }
@@ -51,11 +53,7 @@ public class MediaPlaybackService extends Service {
     @Override
     public void onDestroy() {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE);
-            } else {
-                stopForeground(true);
-            }
+            stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable error) {
             System.err.println("[MediaPlaybackService] 摘除前台通知失败: " + error.getMessage());
         }

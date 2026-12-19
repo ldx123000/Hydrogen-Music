@@ -2,11 +2,11 @@
   import { computed, onActivated, onDeactivated, onUnmounted, ref, watch } from 'vue'
   import { onBeforeRouteLeave } from 'vue-router'
   import QRCode from 'qrcode'
-  import DataCheckAnimaton from './DataCheckAnimaton.vue'
-  import { createQRcode, getQRcodeKey, checkQRcodeStatus } from '../api/login'
-  import { applyLoginSession } from '../utils/accountSession'
-  import { isLogin } from '../utils/authority'
-  import { noticeOpen } from '../utils/dialog'
+  import DataCheckAnimaton from '@shared/components/DataCheckAnimaton.vue'
+  import { createQRcode, getQRcodeKey, checkQRcodeStatus } from '@shared/api/login'
+  import { applyLoginSession } from '@shared/utils/accountSession'
+  import { isLogin } from '@shared/utils/authority'
+  import { noticeOpen } from '@shared/utils/dialog'
 
   const props = defineProps({ active: { type: Boolean, default: true } })
   const emits = defineEmits(['jumpTo'])

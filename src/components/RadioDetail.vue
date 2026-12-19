@@ -6,7 +6,7 @@ import { usePlayerStore } from '../store/playerStore'
 import { useDjStore } from '../store/djStore'
 import { playAll } from '../utils/player/lazy'
 import { loadLibraryPages } from '../utils/libraryPages'
-import LibrarySongList from './LibrarySongList.vue'
+import LibrarySongList from '@/components/LibrarySongList.vue'
 
 const router = useRouter()
 const playerStore = usePlayerStore()

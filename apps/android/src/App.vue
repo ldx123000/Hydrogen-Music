@@ -1,37 +1,37 @@
 <script setup>
-import { computed, defineAsyncComponent, onMounted, onUnmounted } from 'vue';
+import { computed, defineAsyncComponent, onMounted, onUnmounted, provide } from 'vue';
 import Home from './views/Home.vue';
-import ListenTogetherRuntime from './components/ListenTogetherRuntime.vue';
-import Title from './components/Title.vue';
+import ListenTogetherRuntime from '@shared/components/ListenTogetherRuntime.vue';
+import Title from '@shared/components/Title.vue';
 import SearchInput from './components/SearchInput.vue';
-import AudioVisualizer from './components/AudioVisualizer.vue';
-import WindowControl from './components/WindowControl.vue';
+import AudioVisualizer from '@shared/components/AudioVisualizer.vue';
+import WindowControl from '@shared/components/WindowControl.vue';
 import MusicWidget from './components/MusicWidget.vue';
 import MobileTabBar from './components/mobile/MobileTabBar.vue';
 import { useIsMobile } from './composables/useIsMobile';
-import { destroyDesktopLyric, initDesktopLyric } from './utils/desktopLyric';
-import { destroyLyricRuntime, initLyricRuntime } from './composables/usePlayerRuntime';
-import { initMediaSession, initNativeMediaNotification } from './utils/mediaSession';
-import { usePlaylistSync } from './composables/usePlaylistSync';
+import { destroyLyricRuntime, initLyricRuntime } from '@shared/composables/usePlayerRuntime';
+import { initNativeMediaNotification } from './utils/nativeMediaSession';
+import { usePlaylistSync } from '@shared/composables/usePlaylistSync';
 
-import { usePlayerStore } from './store/playerStore';
-import { useOtherStore } from './store/otherStore';
-import { useUserStore } from './store/userStore';
+import { usePlayerStore } from '@shared/store/playerStore';
+import { useOtherStore } from '@shared/store/otherStore';
+import { useUserStore } from '@shared/store/userStore';
 import { useRouter } from 'vue-router';
 import { initAndroidBackButton } from './utils/backButton';
 
 const MusicPlayer = defineAsyncComponent(() => import('./views/MusicPlayer.vue'));
-const VideoPlayer = defineAsyncComponent(() => import('./components/VideoPlayer.vue'));
+const VideoPlayer = defineAsyncComponent(() => import('@shared/components/VideoPlayer.vue'));
 const ContextMenu = defineAsyncComponent(() => import('./components/ContextMenu.vue'));
-const GlobalDialog = defineAsyncComponent(() => import('./components/GlobalDialog.vue'));
-const GlobalNotice = defineAsyncComponent(() => import('./components/GlobalNotice.vue'));
-const Update = defineAsyncComponent(() => import('./components/Update.vue'));
+const GlobalDialog = defineAsyncComponent(() => import('@shared/components/GlobalDialog.vue'));
+const GlobalNotice = defineAsyncComponent(() => import('@shared/components/GlobalNotice.vue'));
+const Update = defineAsyncComponent(() => import('@shared/components/Update.vue'));
 
 const playerStore = usePlayerStore();
 const otherStore = useOtherStore();
 const userStore = useUserStore();
 const router = useRouter();
 const isMobile = useIsMobile();
+provide('playbackRowEvent', computed(() => isMobile.value ? 'click' : 'dblclick'));
 usePlaylistSync();
 const visualizerActive = computed(() => {
     return playerStore.audioVisualizer && playerStore.playerShow && !playerStore.widgetState && !!playerStore.currentMusic;
@@ -43,23 +43,20 @@ const removeCheckUpdateListener = windowApi.checkUpdate((version) => {
 
 // 返回键处理器的取消订阅函数（见下方 onMounted）
 let disposeAndroidBackButton = null;
+let disposeMediaNotification;
 
 onMounted(() => {
     initLyricRuntime();
-    initDesktopLyric();
-    // 系统媒体控制（Android 通知栏 / 锁屏的歌曲信息与播放控制）。
-    // 这个模块一直存在但从没被调用过，所以通知栏始终不显示。
-    initMediaSession();
     // Android WebView 不提供 mediaSession/Notification API（真机实测全是 undefined），
     // 通知栏改由原生插件发系统通知。
-    void initNativeMediaNotification();
+    disposeMediaNotification = initNativeMediaNotification();
     // Android 返回键 / 返回手势：原生只派发事件，具体行为在这里决定
     // （关播放页 → 回上一级 → 才退出 App）。之前没接管，按一下就直接退到桌面。
     disposeAndroidBackButton = initAndroidBackButton(router);
 });
 
 onUnmounted(() => {
-    destroyDesktopLyric();
+    disposeMediaNotification?.();
     destroyLyricRuntime();
     removeCheckUpdateListener?.();
     disposeAndroidBackButton?.();

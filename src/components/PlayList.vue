@@ -1,5 +1,5 @@
 <script setup>
-  import { computed, ref } from 'vue'
+  import { computed, ref, inject } from 'vue'
   import { RecycleScroller } from 'vue-virtual-scroller'
   import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
   import { clearPlaylist, addSong, savePlaylist, setShuffledList } from '../utils/player/lazy'
@@ -8,6 +8,7 @@
   import { storeToRefs } from 'pinia'
   import { getSongDisplayName } from '../utils/songName'
   import { shouldBlockRestrictedPlayback } from '../utils/restrictedPlaybackAvailability'
+  const playbackRowEvent = inject('playbackRowEvent', 'dblclick')
   const router = useRouter()
   const playerStore = usePlayerStore()
   const { playing, playMode, currentIndex, listInfo, songList, songId, widgetState, playlistWidgetShow, lyricShow, showSongTranslation } = storeToRefs(playerStore)
@@ -76,7 +77,7 @@
         key-field="index"
         v-slot="{ item: { song: item, index } }"
       >
-        <div class="list-item" :class="{'list-item-playing': currentIndex === index && songId == item.id, 'list-item-disabled': shouldBlockRestrictedPlayback(item) }" @dblclick="play(item.id, index)">
+        <div class="list-item" :class="{'list-item-playing': currentIndex === index && songId == item.id, 'list-item-disabled': shouldBlockRestrictedPlayback(item) }" @[playbackRowEvent]="play(item.id, index)">
           <div class="item-info">
             <div class="playing-eq" v-show="currentIndex === index && songId == item.id" :class="{ 'is-paused': !playing }" aria-hidden="true">
               <span class="bar"></span>
@@ -86,9 +87,9 @@
             </div>
             <span class="item-name">{{getSongDisplayName(item, '', showSongTranslation)}}</span>
             <span class="item-separator"> - </span>
-            <span class="item-author" @dblclick.stop @click="checkArtist(singer.id, item)" v-for="(singer, index) in item.ar">{{singer.name}}{{index == item.ar.length -1 ? '' : '/'}}</span>
+            <span class="item-author" @dblclick.stop @click.stop="checkArtist(singer.id, item)" v-for="(singer, index) in item.ar">{{singer.name}}{{index == item.ar.length -1 ? '' : '/'}}</span>
           </div>
-          <svg t="1670569532229" @dblclick.stop @click="delCurrentSong(index)" class="item-delete" viewBox="150 150 758 758" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="2597" width="200" height="200"><path d="M558.933333 529.066667l285.866667 285.866666-29.866667 29.866667-285.866666-285.866667-285.866667 285.866667-29.866667-29.866667 285.866667-285.866666L213.333333 243.2l29.866667-29.866667 285.866667 285.866667L814.933333 213.333333l29.866667 29.866667-285.866667 285.866667z" fill="#444444" p-id="2598"></path></svg>
+          <svg t="1670569532229" @dblclick.stop @click.stop="delCurrentSong(index)" class="item-delete" viewBox="150 150 758 758" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="2597" width="200" height="200"><path d="M558.933333 529.066667l285.866667 285.866666-29.866667 29.866667-285.866666-285.866667-285.866667 285.866667-29.866667-29.866667 285.866667-285.866666L213.333333 243.2l29.866667-29.866667 285.866667 285.866667L814.933333 213.333333l29.866667 29.866667-285.866667 285.866667z" fill="#444444" p-id="2598"></path></svg>
         </div>
       </RecycleScroller>
     </div>

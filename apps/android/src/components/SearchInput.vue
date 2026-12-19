@@ -1,10 +1,11 @@
 <script setup>
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { noticeOpen } from '../utils/dialog'
-import { usePlayerStore } from '../store/playerStore'
-import { searchHotDetail, searchSuggest, searchSuggestPc } from '../api/other'
-import { getSongIdFromLink } from '../utils/songLink'
+import { noticeOpen } from '@shared/utils/dialog'
+import { useOtherStore } from '@shared/store/otherStore'
+import { usePlayerStore } from '@shared/store/playerStore'
+import { searchHotDetail, searchSuggest, searchSuggestPc } from '@shared/api/other'
+import { getSongIdFromLink } from '@shared/utils/songLink'
 
 const DEFAULT_ASSIST_LIMIT = 8
 const MIN_ASSIST_LIMIT = 1
@@ -12,6 +13,7 @@ const SUGGEST_DEBOUNCE_MS = 220
 const ASSIST_HOVER_ACTIVATE_DELAY_MS = 140
 
 const playerStore = usePlayerStore()
+const otherStore = useOtherStore()
 const router = useRouter()
 
 const searchInput = ref(null)
@@ -30,7 +32,8 @@ const hotLoaded = ref(false)
 const debounceTimer = ref(null)
 const hoverActivateTimer = ref(null)
 const hoverPendingIndex = ref(-1)
-const requestSeq = ref(0)
+let requestSeq = 0
+let shortcutsSuspended = false
 
 function normalizeAssistLimit(value) {
     const num = Number.parseInt(value, 10)
@@ -78,7 +81,7 @@ function resetMouseHoverSuppression() {
 }
 
 function JTrim(s) {
-    return String(s || '').replace(/(^\s*)|(\s*$)/g, '')
+    return String(s || '').trim()
 }
 
 function normalizeSuggestKey(keyword) {
@@ -233,18 +236,14 @@ function moveAssistSelection(direction) {
     void setActiveAssistIndex(nextIndex, align)
 }
 
-function handleArrowDown() {
-    if (isComposing.value) return
-    moveAssistSelection(1)
-}
-
-function handleArrowUp() {
-    if (isComposing.value) return
-    moveAssistSelection(-1)
+function handleAssistArrow(event, direction) {
+    if (isComposing.value || event.isComposing) return
+    event.preventDefault()
+    moveAssistSelection(direction)
 }
 
 function handleAssistEnter(event) {
-    if (isComposing.value) return
+    if (isComposing.value || event.isComposing) return
 
     if (!songLinkId.value && assistVisible.value && activeAssistIndex.value >= 0) {
         const item = currentList.value[activeAssistIndex.value]
@@ -309,25 +308,13 @@ async function fetchHotList() {
         hotLoaded.value = true
     } catch (_) {
         hotList.value = []
-        hotLoaded.value = true
+        hotLoaded.value = false
     } finally {
         loadingHot.value = false
     }
 }
 
-async function fetchSuggestList(keyword) {
-    const value = JTrim(keyword)
-    if (!value) {
-        resetAssistActiveIndex()
-        suggestList.value = []
-        loadingSuggest.value = false
-        return
-    }
-
-    resetAssistActiveIndex()
-    const seq = ++requestSeq.value
-    loadingSuggest.value = true
-
+async function fetchSuggestList(value, seq) {
     try {
         const [mobileResult, pcResult, webResult] = await Promise.allSettled([
             searchSuggest({
@@ -342,7 +329,7 @@ async function fetchSuggestList(keyword) {
                 type: 'web',
             }),
         ])
-        if (seq != requestSeq.value) return
+        if (seq !== requestSeq) return
 
         const keywordSet = new Set()
         const list = []
@@ -370,29 +357,31 @@ async function fetchSuggestList(keyword) {
 
         suggestList.value = list
     } catch (_) {
-        if (seq != requestSeq.value) return
+        if (seq !== requestSeq) return
         suggestList.value = []
     } finally {
-        if (seq == requestSeq.value) loadingSuggest.value = false
+        if (seq === requestSeq) loadingSuggest.value = false
     }
 }
 
-function handleSearchInput() {
+function handleSearchInput(event) {
+    // 输入一变就让旧响应失效，避免防抖期间选中上一次的建议。
+    const seq = ++requestSeq
+    suggestList.value = []
     clearDebounceTimer()
     resetAssistActiveIndex()
     resetMouseHoverSuppression()
     const keyword = JTrim(searchKeyword.value)
 
-    if (!keyword || songLinkId.value) {
-        requestSeq.value += 1
+    if (event?.isComposing || !keyword || songLinkId.value) {
         loadingSuggest.value = false
-        suggestList.value = []
-        if (!keyword && assistVisible.value) fetchHotList()
+        if (!event?.isComposing && !keyword && assistVisible.value) fetchHotList()
         return
     }
 
+    loadingSuggest.value = true
     debounceTimer.value = setTimeout(() => {
-        fetchSuggestList(keyword)
+        fetchSuggestList(keyword, seq)
     }, SUGGEST_DEBOUNCE_MS)
 }
 
@@ -403,7 +392,10 @@ function searchFoucs(event, state) {
         assistVisible.value = true
         resetAssistActiveIndex()
         resetMouseHoverSuppression()
-        windowApi.unregisterShortcuts()
+        if (!shortcutsSuspended) {
+            shortcutsSuspended = true
+            windowApi.unregisterShortcuts()
+        }
 
         if (JTrim(searchKeyword.value)) handleSearchInput()
         else fetchHotList()
@@ -412,7 +404,10 @@ function searchFoucs(event, state) {
         resetAssistActiveIndex()
         resetMouseHoverSuppression()
         isComposing.value = false
-        windowApi.registerShortcuts()
+        if (shortcutsSuspended) {
+            shortcutsSuspended = false
+            windowApi.registerShortcuts()
+        }
         event.target.placeholder = 'SEARCH'
         searchShow.value = false
         assistVisible.value = false
@@ -423,7 +418,12 @@ const searchInfo = (keyword = searchKeyword.value, byAssist = false) => {
     const value = JTrim(keyword)
     if (value != '') {
         searchKeyword.value = value
-        router.push({ name: 'search', query: { keywords: value } }).catch(() => {})
+        const route = router.currentRoute.value
+        if (route.name === 'search' && route.query.keywords === value) {
+            void otherStore.getSearchInfo(value, true)
+        } else {
+            router.push({ name: 'search', query: { keywords: value } }).catch(() => {})
+        }
 
         if (byAssist && searchInput.value) searchInput.value.blur()
 
@@ -464,9 +464,13 @@ watch(currentList, list => {
     if (activeAssistIndex.value >= list.length) resetAssistActiveIndex()
 })
 
-onUnmounted(() => {
+onBeforeUnmount(() => {
     clearDebounceTimer()
     clearHoverPendingState()
+    if (shortcutsSuspended) {
+        shortcutsSuspended = false
+        windowApi.registerShortcuts?.()
+    }
 })
 </script>
 
@@ -479,8 +483,8 @@ onUnmounted(() => {
                 ref="searchInput"
                 v-model="searchKeyword"
                 @input="handleSearchInput"
-                @keydown.down.prevent="handleArrowDown"
-                @keydown.up.prevent="handleArrowUp"
+                @keydown.down="handleAssistArrow($event, 1)"
+                @keydown.up="handleAssistArrow($event, -1)"
                 @keydown.enter="handleAssistEnter"
                 @compositionstart="isComposing = true"
                 @compositionend="isComposing = false"

@@ -1,11 +1,11 @@
 <script setup>
   import { computed, onActivated, onBeforeUnmount, onMounted, ref } from 'vue'
-  import { playAll } from '../utils/player/lazy';
+  import { playAll } from '@shared/utils/player/lazy';
   import { useRouter } from 'vue-router';
-  import { useLibraryStore } from '../store/libraryStore'
-  import { useLocalStore } from '../store/localStore';
-  import { isLogin } from '../utils/authority';
-  import { noticeOpen } from '../utils/dialog';
+  import { useLibraryStore } from '@shared/store/libraryStore'
+  import { useLocalStore } from '@shared/store/localStore';
+  import { isLogin } from '@shared/utils/authority';
+  import { noticeOpen } from '@shared/utils/dialog';
   import { useIsMobile } from '../composables/useIsMobile';
   const libraryStore = useLibraryStore()
   const localStore = useLocalStore()
@@ -92,8 +92,8 @@
   }
   const playRecAll = async () => {
     if(isLogin()) {
-        await libraryStore.updateRecommendSongs()
-        await playAll('rec', libraryStore.librarySongs)
+        const songs = await libraryStore.loadRecommendSongsForPlayback()
+        if (songs) await playAll('rec', songs)
     } else {
         noticeOpen("请先登录", 2)
         router.push('/login')

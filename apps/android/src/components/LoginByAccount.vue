@@ -1,9 +1,9 @@
 <script setup>
   import { computed, nextTick, onActivated, onDeactivated, onUnmounted, ref, watch } from 'vue'
-  import DataCheckAnimaton from './DataCheckAnimaton.vue'
-  import { noticeOpen } from '../utils/dialog'
-  import { loginByPhone, sendPhoneCaptcha } from '../api/login'
-  import { applyLoginSession } from '../utils/accountSession'
+  import DataCheckAnimaton from '@shared/components/DataCheckAnimaton.vue'
+  import { noticeOpen } from '@shared/utils/dialog'
+  import { loginByPhone, sendPhoneCaptcha } from '@shared/api/login'
+  import { applyLoginSession } from '@shared/utils/accountSession'
 
   const props = defineProps({ active: { type: Boolean, default: true } })
   const emits = defineEmits(['jumpTo'])

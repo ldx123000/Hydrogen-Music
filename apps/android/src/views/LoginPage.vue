@@ -14,7 +14,7 @@
     <div class="login-mode">
       <div class="mode-type mode-netease" @click="modeSelect(1)">
         <div class="type-img">
-          <img src="@shared-assets/img/netease-music.png" alt="">
+          <img src="@shared/assets/img/netease-music.png" alt="">
         </div>
         <div class="type-info">
           <span class="type-title">云音乐</span>

@@ -9,7 +9,7 @@
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
-import { useUserStore } from '../../store/userStore'
+import { useUserStore } from '@shared/store/userStore'
 
 const route = useRoute()
 const userStore = useUserStore()

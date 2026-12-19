@@ -3,7 +3,7 @@
   import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router';
   import { useOtherStore } from '../store/otherStore';
   import { storeToRefs } from 'pinia';
-  import LibrarySongList from '../components/LibrarySongList.vue';
+  import LibrarySongList from '@/components/LibrarySongList.vue';
   import LibraryAlbumList from '../components/LibraryAlbumList.vue';
   import SearchResultList from '../components/SearchResultList.vue';
   

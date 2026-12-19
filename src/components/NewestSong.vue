@@ -1,11 +1,12 @@
 <script setup>
-  import { onActivated, ref } from 'vue'
+  import { onActivated, ref, inject } from 'vue'
   import { useRouter } from 'vue-router';
   import { getNewestSong } from '../api/song';
   import { addToNext, startMusic, pauseMusic } from '../utils/player/lazy';
   import { usePlayerStore } from '../store/playerStore';
   import { storeToRefs } from 'pinia';
   import { getSongDisplayName } from '../utils/songName';
+  const playbackRowEvent = inject('playbackRowEvent', 'dblclick')
 
   const router = useRouter()
   const playerStore = usePlayerStore()
@@ -68,7 +69,7 @@
   <div class="newest-song">
     <div class="newest-song-title">最新歌曲</div>
     <div class="song-list">
-        <div class="list-item" @dblclick="play(item)" v-for="(item, index) in newestSongList">
+        <div class="list-item" @[playbackRowEvent]="play(item)" v-for="(item, index) in newestSongList">
             <div class="item-info">
                 <div class="song-img">
                     <img v-lazy :src="getImgUrl(item)" alt="">
@@ -76,7 +77,7 @@
                 <div class="song-other">
                     <div class="song-name">{{getSongDisplayName(item, '', showSongTranslation)}}</div>
                     <div class="song-author">
-                        <span @click="checkArtist(singer.id)" v-for="(singer, index) in (item.song?.artists || [])">{{singer.name}}{{index == (item.song?.artists?.length || 0) - 1 ? '' : '/'}}</span>
+                        <span @click.stop="checkArtist(singer.id)" v-for="(singer, index) in (item.song?.artists || [])">{{singer.name}}{{index == (item.song?.artists?.length || 0) - 1 ? '' : '/'}}</span>
                     </div>
                 </div>
             </div>

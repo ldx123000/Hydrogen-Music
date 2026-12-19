@@ -76,6 +76,7 @@ export const useLocalStore = defineStore('localStore', {
         // 恢复旧队列时先等待用户操作，追加歌曲会开始下载，手动暂停后则保持暂停。
         isDownloading: null,
         downloadList: [],
+        publicDownloads: false,
         downloadedFolderSettings: null,
         downloadedMusicFolder: null,
         localFolderSettings: [],
@@ -94,6 +95,7 @@ export const useLocalStore = defineStore('localStore', {
         lookupIndex: createLookupIndexState(),
     }),
     getters: {
+        canDownload: state => !!state.downloadedFolderSettings || state.publicDownloads,
         getSongSearchText(state) {
             const { local, downloaded } = state.lookupIndex.songSearchByScope
             return (song, scope) => {
@@ -105,7 +107,7 @@ export const useLocalStore = defineStore('localStore', {
     },
     actions: {
         updateDownloadList(list) {
-            if (!this.downloadedFolderSettings) {
+            if (!this.canDownload) {
                 noticeOpen('请先在设置中设置下载目录', 2)
                 return
             }

@@ -9,7 +9,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
 import android.media.AudioManager;
@@ -17,6 +16,9 @@ import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Build;
+import android.util.Log;
+
+import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -24,9 +26,7 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -58,7 +58,8 @@ public class MediaNotificationPlugin extends Plugin {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
     private Bitmap coverBitmap;
-    private String coverUrlLoaded = "";
+    private volatile String coverUrl = "";
+    private Bitmap fallbackIcon;
 
     private String title = "";
     private String artist = "";
@@ -75,36 +76,42 @@ public class MediaNotificationPlugin extends Plugin {
     public void load() {
         try {
             Context context = getContext();
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                mediaSession = new MediaSession(context, "HydrogenMusic");
-                mediaSession.setCallback(new MediaSession.Callback() {
-                    @Override
-                    public void onPlay() {
-                        emit("play");
-                    }
+            mediaSession = new MediaSession(context, "HydrogenMusic");
+            mediaSession.setCallback(new MediaSession.Callback() {
+                @Override
+                public void onPlay() {
+                    emit("play");
+                }
 
-                    @Override
-                    public void onPause() {
-                        emit("pause");
-                    }
+                @Override
+                public void onPause() {
+                    emit("pause");
+                }
 
-                    @Override
-                    public void onSkipToNext() {
-                        emit("next");
-                    }
+                @Override
+                public void onSkipToNext() {
+                    emit("next");
+                }
 
-                    @Override
-                    public void onSkipToPrevious() {
-                        emit("previous");
-                    }
-                });
-                mediaSession.setActive(true);
-                // 必须声明这两组能力，系统才把媒体键/蓝牙按键转给我们，
-                // 否则通知栏上按钮点了没反应。
-                mediaSession.setFlags(
-                        MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
-                                | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
-            }
+                @Override
+                public void onSeekTo(long position) {
+                    JSObject data = new JSObject();
+                    data.put("action", "seek");
+                    data.put("position", position);
+                    notifyListeners("mediaAction", data);
+                }
+
+                @Override
+                public void onSkipToPrevious() {
+                    emit("previous");
+                }
+            });
+
+            // 必须声明这两组能力，系统才把媒体键/蓝牙按键转给我们，
+            // 否则通知栏上按钮点了没反应。
+            mediaSession.setFlags(
+                    MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+                            | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
             registerActionReceiver(context);
         } catch (Throwable error) {
             // 通知栏属于锦上添花，绝不能让它的初始化把 App 拉崩
@@ -134,11 +141,7 @@ public class MediaNotificationPlugin extends Plugin {
             filter.addAction(ACTION_NEXT);
             filter.addAction(ACTION_PREV);
             filter.addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
-            if (Build.VERSION.SDK_INT >= 33) {
-                context.registerReceiver(actionReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                context.registerReceiver(actionReceiver, filter);
-            }
+            ContextCompat.registerReceiver(context, actionReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
         } catch (Throwable error) {
             System.err.println("[MediaNotification] 注册媒体按键失败: " + error.getMessage());
         }
@@ -170,8 +173,7 @@ public class MediaNotificationPlugin extends Plugin {
             System.out.println("[MediaNotification] 收到动作 -> " + action);
             JSObject data = new JSObject();
             data.put("action", action);
-            // keepAlive=true：App 在后台时也要能把按键事件送回前端
-            notifyListeners("mediaAction", data, true);
+            notifyListeners("mediaAction", data);
             System.out.println("[MediaNotification] 已回传前端: " + action);
         } catch (Throwable error) {
             System.err.println("[MediaNotification] 事件回传失败: " + error.getMessage());
@@ -188,8 +190,9 @@ public class MediaNotificationPlugin extends Plugin {
             // 曲目标识与时长：MIUI 的媒体卡片/灵动岛在 mediaId 为空、时长为 0 时
             // 渲染会出问题（实测抛 NPE 且按钮点不动），这里一并带上。
             String nextMediaId = call.getString("mediaId", "");
-            if (nextMediaId != null && !nextMediaId.isEmpty() && !nextMediaId.equals(mediaId)) {
+            if (!nextMediaId.equals(mediaId)) {
                 // 换曲了：进度归零，避免系统控件沿用上一首的位置
+                durationMs = 0;
                 positionMs = 0;
                 metadataDurationMs = 0;
                 mediaId = nextMediaId;
@@ -197,12 +200,13 @@ public class MediaNotificationPlugin extends Plugin {
             long nextDuration = readLong(call, "duration", -1L);
             if (nextDuration > 0) durationMs = nextDuration;
             String nextCover = call.getString("coverUrl", "");
-            if (nextCover == null) nextCover = "";
-            if (!nextCover.isEmpty() && !nextCover.equals(coverUrlLoaded)) {
-                coverUrlLoaded = nextCover;
-                loadCover(nextCover);
+            if (!nextCover.equals(coverUrl)) {
+                coverBitmap = null;
+                coverUrl = nextCover;
+                if (!nextCover.isEmpty()) loadCover(nextCover);
             }
             visible = true;
+            if (mediaSession != null && !mediaSession.isActive()) mediaSession.setActive(true);
             updateNotification();
             call.resolve();
         } catch (Throwable error) {
@@ -221,83 +225,84 @@ public class MediaNotificationPlugin extends Plugin {
         }
     }
 
-    /**
-     * 推送当前进度（毫秒）。
-     *
-     * 为什么需要：通知栏媒体卡片上的进度条与「当前时间 / 总时长」读的是
-     * MediaSession 的 PlaybackState（position/speed）与 MediaMetadata 的
-     * METADATA_KEY_DURATION。此前 JS 侧只在切歌时推过一次，且位置恒为
-     * PLAYBACK_POSITION_UNKNOWN，系统拿不到有效位置就固定显示 00:00 - 00:00
-     * （用户实测反馈）。这里由 JS 按秒级节流持续推送。
-     *
-     * 注意：时长只在**变化时**才重建 metadata —— metadata 里带位图，
-     * 每秒重建一次纯属浪费，还可能让系统侧反复刷新封面。
-     */
     @PluginMethod
     public void setProgress(PluginCall call) {
         try {
-            long position = readLong(call, "position", 0L);
-            long duration = readLong(call, "duration", -1L);
-            if (position < 0) position = 0L;
-            if (duration > 0) durationMs = duration;
-            if (!visible || mediaSession == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
-                call.resolve();
-                return;
-            }
-            long dur = durationMs;
-            long pos = Math.min(position, dur);
-            long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
-                    | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT
-                    | PlaybackState.ACTION_SKIP_TO_PREVIOUS;
-            mediaSession.setPlaybackState(new PlaybackState.Builder()
-                    .setActions(actions)
-                    .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
-                            pos, playing ? 1f : 0f)
-                    .setBufferedPosition(dur)
-                    .build());
-            // 播放位置在 MediaSession 里按"毫秒"给；时长只在变化时重建 metadata
-            if (dur > 0 && dur != metadataDurationMs) {
-                MediaMetadata.Builder metadata = new MediaMetadata.Builder()
-                        .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                        .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-                        .putString(MediaMetadata.METADATA_KEY_ALBUM, album)
-                        .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, mediaId)
-                        .putLong(MediaMetadata.METADATA_KEY_DURATION, dur);
-                Bitmap largeIcon = coverBitmap != null ? coverBitmap : appIconBitmap();
-                if (largeIcon != null) {
-                    metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, largeIcon);
-                    metadata.putBitmap(MediaMetadata.METADATA_KEY_ART, largeIcon);
-                }
-                mediaSession.setMetadata(metadata.build());
-                metadataDurationMs = dur;
+            if (visible && mediaSession != null) {
+                positionMs = Math.max(0, readLong(call, "position", 0));
+                long duration = readLong(call, "duration", -1);
+                if (duration > 0) durationMs = duration;
+                updatePlaybackState();
+                if (durationMs != metadataDurationMs) updateMetadata();
             }
             call.resolve();
-        } catch (Throwable error) {
-            call.reject("更新进度失败: " + error.getMessage());
+        } catch (RuntimeException error) {
+            call.reject("更新进度失败", error);
         }
+    }
+
+    private void updatePlaybackState() {
+        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT
+                | PlaybackState.ACTION_SKIP_TO_PREVIOUS;
+        if (durationMs > 0) actions |= PlaybackState.ACTION_SEEK_TO;
+        long position = durationMs > 0 ? Math.min(positionMs, durationMs) : PlaybackState.PLAYBACK_POSITION_UNKNOWN;
+        mediaSession.setPlaybackState(new PlaybackState.Builder()
+                .setActions(actions)
+                .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                        position, playing ? 1f : 0f)
+                .setBufferedPosition(durationMs)
+                .build());
+    }
+
+    private Bitmap largeIcon() {
+        if (coverBitmap != null) return coverBitmap;
+        if (fallbackIcon == null) fallbackIcon = appIconBitmap();
+        return fallbackIcon;
+    }
+
+    private void updateMetadata() {
+        MediaMetadata.Builder metadata = new MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, album)
+                .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, mediaId)
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs);
+        Bitmap icon = largeIcon();
+        if (icon != null) {
+            metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, icon);
+            metadata.putBitmap(MediaMetadata.METADATA_KEY_ART, icon);
+        }
+        mediaSession.setMetadata(metadata.build());
+        metadataDurationMs = durationMs;
     }
 
     @PluginMethod
     public void hide(PluginCall call) {
         try {
-            visible = false;
-            NotificationManager manager = notificationManager();
-            // 顺序很重要：前台服务只要还活着，系统就会用 startForeground 的粘性通知
-            // 把 manager.cancel() 顶回去（实测 cancel 无效，通知一直赖在通知栏）。
-            // 必须先摘掉"前台"状态再停服务，最后 cancel。
-            try {
-                Intent serviceIntent = new Intent(getContext(), MediaPlaybackService.class);
-                getContext().stopService(serviceIntent);
-            } catch (Throwable ignored) {}
-            if (manager != null) manager.cancel(NOTIFICATION_ID);
-            if (mediaSession != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                mediaSession.setPlaybackState(new PlaybackState.Builder()
-                        .setState(PlaybackState.STATE_NONE, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
-                        .build());
-            }
+            clearNotification();
             call.resolve();
-        } catch (Throwable error) {
-            call.reject("关闭媒体通知失败: " + error.getMessage());
+        } catch (RuntimeException error) {
+            call.reject("关闭媒体通知失败", error);
+        }
+    }
+
+    private void clearNotification() {
+        visible = false;
+        playing = false;
+        coverUrl = "";
+        coverBitmap = null;
+        mediaId = "";
+        durationMs = metadataDurationMs = positionMs = 0;
+        MediaPlaybackService.currentNotification = null;
+        // 必须先停掉前台服务，否则系统会恢复刚取消的通知。
+        getContext().stopService(new Intent(getContext(), MediaPlaybackService.class));
+        NotificationManager manager = notificationManager();
+        if (manager != null) manager.cancel(NOTIFICATION_ID);
+        if (mediaSession != null) {
+            mediaSession.setActive(false);
+            mediaSession.setPlaybackState(null);
+            mediaSession.setMetadata(null);
         }
     }
 
@@ -305,25 +310,24 @@ public class MediaNotificationPlugin extends Plugin {
         return (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
     }
 
-    private void loadCover(final String url) {
+    private void loadCover(String url) {
         executor.execute(() -> {
-            HttpURLConnection connection = null;
+            if (!url.equals(coverUrl)) return;
             try {
-                connection = (HttpURLConnection) new URL(url).openConnection();
-                connection.setConnectTimeout(6000);
-                connection.setReadTimeout(6000);
-                connection.setInstanceFollowRedirects(true);
-                try (InputStream input = connection.getInputStream()) {
-                    Bitmap bitmap = BitmapFactory.decodeStream(input);
-                    if (bitmap != null) {
-                        coverBitmap = bitmap;
+                Bitmap bitmap = CoverArt.notification(url);
+                if (bitmap == null) return;
+                // 与 show、hide 串行，不能让迟到的旧封面覆盖新歌或重新拉起服务。
+                getBridge().execute(() -> {
+                    if (!visible || !url.equals(coverUrl)) return;
+                    coverBitmap = bitmap;
+                    try {
                         updateNotification();
+                    } catch (RuntimeException error) {
+                        Log.w("MediaNotification", "Could not update artwork", error);
                     }
-                }
-            } catch (Throwable error) {
-                // 封面拉不到就退化成纯文字通知
-            } finally {
-                if (connection != null) connection.disconnect();
+                });
+            } catch (IOException | RuntimeException error) {
+                Log.d("MediaNotification", "Could not load artwork", error);
             }
         });
     }
@@ -331,8 +335,7 @@ public class MediaNotificationPlugin extends Plugin {
     private PendingIntent actionIntent(String action, int requestCode) {
         Intent intent = new Intent(action);
         intent.setPackage(getContext().getPackageName());
-        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         return PendingIntent.getBroadcast(getContext(), requestCode, intent, flags);
     }
 
@@ -373,8 +376,7 @@ public class MediaNotificationPlugin extends Plugin {
         }
 
         Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
-        int contentFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) contentFlags |= PendingIntent.FLAG_IMMUTABLE;
+        int contentFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent contentIntent = launch == null
                 ? null
                 : PendingIntent.getActivity(context, 0, launch, contentFlags);
@@ -394,7 +396,7 @@ public class MediaNotificationPlugin extends Plugin {
         if (contentIntent != null) builder.setContentIntent(contentIntent);
         // 大图标必须是真正的 Bitmap：拿不到封面就用应用图标兜底。
         // 只给资源 id 的话 MIUI 的媒体卡片会崩（见 appIconBitmap 的说明）。
-        Bitmap largeIcon = coverBitmap != null ? coverBitmap : appIconBitmap();
+        Bitmap largeIcon = largeIcon();
         if (largeIcon != null) builder.setLargeIcon(largeIcon);
 
         builder.addAction(new Notification.Action.Builder(
@@ -406,38 +408,13 @@ public class MediaNotificationPlugin extends Plugin {
         builder.addAction(new Notification.Action.Builder(
                 android.R.drawable.ic_media_next, "下一首", actionIntent(ACTION_NEXT, 13)).build());
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && mediaSession != null) {
+        if (mediaSession != null) {
             builder.setStyle(new Notification.MediaStyle()
                     .setMediaSession(mediaSession.getSessionToken())
                     .setShowActionsInCompactView(0, 1, 2));
 
-            long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
-                    | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT
-                    | PlaybackState.ACTION_SKIP_TO_PREVIOUS;
-            // 位置必须是**有效毫秒数**，不能用 PLAYBACK_POSITION_UNKNOWN：
-            // 系统拿不到有效位置时，通知栏那张卡片的时间会显示成 00:00 - 00:00
-            // （用户实测反馈）。时长未知时才退回 UNKNOWN。
-            long statePosition = durationMs > 0 ? Math.min(positionMs, durationMs) : PlaybackState.PLAYBACK_POSITION_UNKNOWN;
-            PlaybackState.Builder playback = new PlaybackState.Builder()
-                    .setActions(actions)
-                    .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
-                            statePosition, playing ? 1f : 0f);
-            if (durationMs > 0) playback.setBufferedPosition(durationMs);
-            mediaSession.setPlaybackState(playback.build());
-
-            MediaMetadata.Builder metadata = new MediaMetadata.Builder()
-                    .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                    .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-                    .putString(MediaMetadata.METADATA_KEY_ALBUM, album)
-                    .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, mediaId)
-                    .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs);
-            // 专辑图同样给位图（拿不到封面就用应用图标），避免系统侧拿到资源型 Icon
-            if (largeIcon != null) {
-                metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, largeIcon);
-                metadata.putBitmap(MediaMetadata.METADATA_KEY_ART, largeIcon);
-            }
-            mediaSession.setMetadata(metadata.build());
-            metadataDurationMs = durationMs;
+            updatePlaybackState();
+            updateMetadata();
         }
 
         Notification notification = builder.build();
@@ -451,14 +428,10 @@ public class MediaNotificationPlugin extends Plugin {
         // 真正的回收时机是 hide()（没有曲目了）。
         try {
             Intent serviceIntent = new Intent(context, MediaPlaybackService.class);
-            if (visible) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(serviceIntent);
-                } else {
-                    context.startService(serviceIntent);
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(serviceIntent);
             } else {
-                context.stopService(serviceIntent);
+                context.startService(serviceIntent);
             }
         } catch (Throwable error) {
             System.err.println("[MediaNotification] 前台服务切换失败: " + error.getMessage());
@@ -473,6 +446,12 @@ public class MediaNotificationPlugin extends Plugin {
                 actionReceiver = null;
             }
         } catch (Throwable ignored) {
+        }
+        executor.shutdownNow();
+        clearNotification();
+        if (mediaSession != null) {
+            mediaSession.release();
+            mediaSession = null;
         }
         super.handleOnDestroy();
     }
