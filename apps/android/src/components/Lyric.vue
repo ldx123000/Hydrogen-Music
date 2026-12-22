@@ -212,7 +212,7 @@ function toggleLyricTranslation() {
     if (!Array.isArray(list)) return
     const at = list.indexOf('trans')
     if (at === -1) {
-        if (list.indexOf('noTrans') === -1) list.push('trans')
+        list.push('trans')
     } else {
         list.splice(at, 1)
     }

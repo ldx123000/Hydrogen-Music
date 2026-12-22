@@ -534,7 +534,7 @@ const addToPlaylist = () => {
                 <!-- 罗马音歌词图标 - 只有在当前歌曲有罗马音歌词时才显示 -->
                 <svg
                     t="1673182533775"
-                    v-show="hasRomaLyric && lyricType.indexOf('roma') != -1 && lyricType.indexOf('noRoma') == -1"
+                    v-show="hasRomaLyric && lyricType.indexOf('roma') != -1"
                     @click="lyricType.splice(lyricType.indexOf('roma'), 1)"
                     class="icon lyric-toggle active"
                     viewBox="-103 -102 1229 1229"
@@ -552,7 +552,7 @@ const addToPlaylist = () => {
                 </svg>
                 <svg
                     t="1673182533775"
-                    v-show="hasRomaLyric && lyricType.indexOf('roma') == -1 && lyricType.indexOf('noRoma') == -1"
+                    v-show="hasRomaLyric && lyricType.indexOf('roma') == -1"
                     @click="lyricType.push('roma')"
                     class="icon lyric-toggle inactive"
                     viewBox="-103 -102 1229 1229"
@@ -571,7 +571,7 @@ const addToPlaylist = () => {
                 <!-- 翻译歌词图标 - 只有在当前歌曲有翻译歌词时才显示 -->
                 <svg
                     t="1673182625534"
-                    v-show="hasTransLyric && lyricType.indexOf('trans') != -1 && lyricType.indexOf('noTrans') == -1"
+                    v-show="hasTransLyric && lyricType.indexOf('trans') != -1"
                     @click="lyricType.splice(lyricType.indexOf('trans'), 1)"
                     class="icon lyric-toggle active"
                     viewBox="-102 -102 1229 1229"
@@ -589,7 +589,7 @@ const addToPlaylist = () => {
                 </svg>
                 <svg
                     t="1673182625534"
-                    v-show="hasTransLyric && lyricType.indexOf('trans') == -1 && lyricType.indexOf('noTrans') == -1"
+                    v-show="hasTransLyric && lyricType.indexOf('trans') == -1"
                     @click="lyricType.push('trans')"
                     class="icon lyric-toggle inactive"
                     viewBox="-102 -102 1229 1229"
@@ -608,7 +608,7 @@ const addToPlaylist = () => {
                 <!-- 原歌词图标 - 只有在当前歌曲有原歌词时才显示 -->
                 <svg
                     t="1673182198291"
-                    v-show="hasOriginalLyric && lyricType.indexOf('original') != -1 && lyricType.indexOf('noOriginal') == -1"
+                    v-show="hasOriginalLyric && lyricType.indexOf('original') != -1"
                     @click="lyricType.splice(lyricType.indexOf('original'), 1)"
                     class="icon lyric-toggle active"
                     viewBox="-102 -102 1229 1229"
@@ -636,7 +636,7 @@ const addToPlaylist = () => {
                 </svg>
                 <svg
                     t="1673182198291"
-                    v-show="hasOriginalLyric && lyricType.indexOf('original') == -1 && lyricType.indexOf('noOriginal') == -1"
+                    v-show="hasOriginalLyric && lyricType.indexOf('original') == -1"
                     @click="lyricType.push('original')"
                     class="icon lyric-toggle inactive"
                     viewBox="-102 -102 1229 1229"
