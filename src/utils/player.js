@@ -173,7 +173,12 @@ function normalizePlayerSongId(value) {
 }
 
 function isPersonalFMContext() {
-    return listInfo.value?.type === 'personalfm'
+    if (listInfo.value?.type === 'personalfm') return true
+    // 私人漫游播放时队列只包含当前 FM 歌曲。刷新播放状态时即使 listInfo 短暂缺失，
+    // 仍应把全局上一首/下一首交给 FM 页面处理，避免退回普通歌单逻辑。
+    return Array.isArray(songList.value)
+        && songList.value.length === 1
+        && songList.value[0]?.type === 'fm'
 }
 
 function getCurrentSong() {

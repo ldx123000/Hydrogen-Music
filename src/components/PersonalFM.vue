@@ -578,6 +578,7 @@ function cancelCoverTransitionState() {
 
 function resetFmAccountState() {
     fmRefreshToken += 1
+    fmPlayToken += 1
     fmSongs.value = []
     playedSongs.value = []
     fmPoolIds.clear()
@@ -604,7 +605,7 @@ const currentSong = computed(() => {
 })
 
 const isPlaying = computed(() => {
-    return playing.value && songId.value === currentSong.value?.id
+    return playing.value && normalizeSongId(songId.value) === normalizeSongId(currentSong.value?.id)
 })
 
 const prevCandidateSong = computed(() => {
@@ -1071,7 +1072,7 @@ const togglePlay = async () => {
     }
 
     // 如果当前歌曲已经在播放，只需要切换播放状态
-    if (songId.value === currentSong.value.id && playerStore.currentMusic) {
+    if (normalizeSongId(songId.value) === normalizeSongId(currentSong.value.id) && playerStore.currentMusic) {
         if (playing.value) {
             playerStore.currentMusic.pause?.()
         } else {
@@ -1093,7 +1094,9 @@ const togglePlay = async () => {
 
         const preferredQuality = getPreferredQuality(quality.value)
         const trackInfo = await resolveTrackWithMatchedFallback(normalizedCurrentSong, preferredQuality, { id: targetSongId })
-        if (playToken !== fmPlayToken || currentSong.value?.id !== targetSongId) return
+        if (playToken !== fmPlayToken
+            || normalizeSongId(currentSong.value?.id) !== targetSongId
+            || (!isFmViewActive && playerStore.listInfo?.type !== 'personalfm')) return
 
         if (trackInfo && trackInfo.url) {
             const musicUrl = trackInfo.url
@@ -1121,7 +1124,7 @@ const togglePlay = async () => {
             playerStore.lyricsObjArr = null
             playerStore.currentLyricIndex = -1
             void metadataTask.then(() => {
-                if (playerStore.songId !== targetSongId) return
+                if (normalizeSongId(playerStore.songId) !== targetSongId) return
                 Object.assign(sourceSong, normalizedCurrentSong, { type: 'fm' })
                 const activeSong = playerStore.songList?.[0]
                 if (activeSong?.id === targetSongId) {
@@ -1138,16 +1141,16 @@ const togglePlay = async () => {
             }, true, { targetSongId })
 
             if (prefetchedLyric) {
-                if (playerStore.songId === targetSongId) playerStore.lyric = prefetchedLyric
+                if (normalizeSongId(playerStore.songId) === targetSongId) playerStore.lyric = prefetchedLyric
             } else {
                 try {
                     const lyricResponse = await getLyric(targetSongId)
-                    if (playerStore.songId === targetSongId) {
+                    if (normalizeSongId(playerStore.songId) === targetSongId) {
                         playerStore.lyric = lyricResponse || createEmptyLyric()
                     }
                 } catch (lyricError) {
                     console.warn('Failed to load lyrics:', lyricError)
-                    if (playerStore.songId === targetSongId) {
+                    if (normalizeSongId(playerStore.songId) === targetSongId) {
                         playerStore.lyric = createEmptyLyric()
                     }
                 }
@@ -1578,13 +1581,14 @@ const handleFMGaplessStarted = async event => {
     if (!targetId) return
     if (normalizeSongId(currentSong.value?.id) === targetId) return
 
-    const historyCandidate = playedSongs.value[currentIndex.value + 1]
-    if (normalizeSongId(historyCandidate?.id) === targetId) {
-        const transitionToken = await startPassiveCoverShift('next')
+    const historyIndex = playedSongs.value.findIndex(song => normalizeSongId(song?.id) === targetId)
+    if (historyIndex !== -1) {
+        const direction = historyIndex > currentIndex.value ? 'next' : 'prev'
+        const transitionToken = await startPassiveCoverShift(direction)
         const previousCoverLayout = transitionToken === coverNavigationToken ? captureCoverLayout() : null
         commitCoverSongChange(
             () => {
-                currentIndex.value++
+                currentIndex.value = historyIndex
             },
             { previousLayout: previousCoverLayout, startPlayback: false }
         )
@@ -1593,7 +1597,18 @@ const handleFMGaplessStarted = async event => {
         return
     }
 
-    if (!fmSongs.value.some(song => normalizeSongId(song?.id) === targetId)) return
+    if (!fmSongs.value.some(song => normalizeSongId(song?.id) === targetId)) {
+        // 曲库刷新或候选池重建可能先移除了已预加载的歌曲。
+        // 播放器已经把该歌曲放进当前队列，恢复它后再写入漫游历史，避免页面和实际播放失步。
+        if (playerStore.listInfo?.type !== 'personalfm') return
+        const activeSong = Array.isArray(playerStore.songList)
+            ? playerStore.songList.find(song => normalizeSongId(song?.id) === targetId)
+            : null
+        const recoveredSong = normalizeFmSong(activeSong)
+        if (!recoveredSong) return
+        fmSongs.value.push(recoveredSong)
+        fmPoolIds.add(targetId)
+    }
 
     const transitionToken = normalizeSongId(nextCandidateSong.value?.id) === targetId ? await startPassiveCoverShift('next') : null
     const previousCoverLayout = transitionToken === coverNavigationToken ? captureCoverLayout() : null
